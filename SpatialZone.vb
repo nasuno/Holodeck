@@ -1,6 +1,137 @@
-﻿Imports Current.PluginApi
+﻿' SpatialZone.vb
+
+Imports System.Threading
+Imports Current.PluginApi
 
 Public Class SpatialZone
+
+    ' Scrolling viewport. The zone wraps the WHOLE text once; FirstVisibleLine
+    ' picks the document row drawn at the top. Scrolling redraws glyphs only -
+    ' border, gutters, triangles and the AABB are untouched, so the frame cannot
+    ' shift and no wrap runs.
+    Private _documentLines As New List(Of String)
+    Private _firstVisibleLine As Integer = 0
+    Private _visibleLines As Integer = 0
+    Private _layoutVersion As Long = 0
+    Private _layoutLive As Boolean = False
+
+    ' Read by the four write paths that would otherwise rebuild a corpse's
+    ' objects into the SHARED structures 11001-11003, which stay live for every
+    ' other zone. Reads are left open: a stale adapter answers with the emptied
+    ' state, which is honest and harmless.
+    Private _disposed As Boolean = False
+
+    Public ReadOnly Property IsDisposed As Boolean
+        Get
+            Return _disposed
+        End Get
+    End Property
+
+    Public ReadOnly Property LineCount As Integer
+        Get
+            Return _documentLines.Count
+        End Get
+    End Property
+
+    Public ReadOnly Property VisibleLines As Integer
+        Get
+            Return _visibleLines
+        End Get
+    End Property
+
+    ' Never negative: a document shorter than the window has a ceiling of 0.
+    Public ReadOnly Property MaxFirstVisibleLine As Integer
+        Get
+            Return Math.Max(0, _documentLines.Count - _visibleLines)
+        End Get
+    End Property
+
+    ' Interlocked because plugins read this from their own threads - the same
+    ' idiom as CoordinateSystem.Version. 0 means no wrap has yet happened.
+    Public ReadOnly Property LayoutVersion As Long
+        Get
+            Return Interlocked.Read(_layoutVersion)
+        End Get
+    End Property
+
+    ' False when the zone has no valid rectangle. The numbers are then the last
+    ' good ones, kept on purpose so a zone shown again keeps the man's seat.
+    Public ReadOnly Property LayoutLive As Boolean
+        Get
+            Return _layoutLive
+        End Get
+    End Property
+
+    ' Absolute document index. Out of range returns "".
+    Public Function LineAt(index As Integer) As String
+        If index < 0 OrElse index >= _documentLines.Count Then Return ""
+        Return _documentLines(index)
+    End Function
+
+    ' Assigning draws. No wrap, no version bump, no event. Out of range clamps.
+    Public Property FirstVisibleLine As Integer
+        Get
+            Return _firstVisibleLine
+        End Get
+        Set(value As Integer)
+            Dim want = Math.Max(0, Math.Min(value, MaxFirstVisibleLine))
+            If want = _firstVisibleLine Then Exit Property
+            _firstVisibleLine = want
+            If Not _layoutLive Then Exit Property
+            RemoveObjectIdsFromStructure(fontStructureId, collectedFontObjectIds)
+            collectedFontObjectIds.Clear()
+            collectedFontPoints.Clear()
+            DrawVisibleWindow()
+        End Set
+    End Property
+
+    Public Sub ScrollBy(delta As Integer)
+        FirstVisibleLine += delta
+    End Sub
+
+    Public Sub ScrollToEnd()
+        FirstVisibleLine = MaxFirstVisibleLine
+    End Sub
+
+    ' Loaded once, not once per redraw. Scrolling redraws often, and the old
+    ' code read the whole font folder on every one.
+    ' Path comes from [Font] Path= in commands.ini; the default is the old
+    ' hard-coded literal, so a host whose INI predates the section is unchanged.
+    ' The folder check is new work: the path is user-editable now, so a typo
+    ' must name itself rather than throw from deep inside the loader.
+    Private Shared _fontCharMap As CharacterMap
+    Private Shared Function GetFontCharMap() As CharacterMap
+        If _fontCharMap Is Nothing Then
+            ' Default is relative to the exe, so it holds on any machine and any
+            ' platform - an absolute default only ever works on one box. Path.Combine
+            ' picks the separator; never write one literally.
+            Dim path = IniManager.GetSectionString("Font", "Path",
+                                                   IO.Path.Combine("plugins", "Font5x7"))
+
+            ' "Path=" with nothing after it is a found key, so the default does not
+            ' apply. Left alone it resolves to BaseDirectory itself, which exists -
+            ' and the loader then scans the exe folder and dies further downstream
+            ' complaining about a missing Slash glyph. Refuse it here, where the
+            ' message can name the cause.
+            If String.IsNullOrWhiteSpace(path) Then
+                Throw New IO.DirectoryNotFoundException(
+                    "[Font] Path= in commands.ini is empty. Give it a folder, or remove the line to use the default.")
+            End If
+
+            ' %VARS% expand, and a relative path resolves against the exe folder
+            ' where commands.ini itself lives - not the working directory, which is
+            ' whatever the shell happened to be in. Both are no-ops on an absolute path.
+            path = Environment.ExpandEnvironmentVariables(path)
+            If Not IO.Path.IsPathRooted(path) Then path = IO.Path.Combine(AppContext.BaseDirectory, path)
+
+            If Not IO.Directory.Exists(path) Then
+                Throw New IO.DirectoryNotFoundException(
+                    $"Font folder not found: '{path}'. Set [Font] Path= in commands.ini.")
+            End If
+            _fontCharMap = LoadCharacterMapFromFiles(path)
+        End If
+        Return _fontCharMap
+    End Function
 
     Public Property BoundingBoxAABB As ((Integer, Integer, Integer), (Integer, Integer, Integer))
     Private _wrappedCharIndex As Dictionary(Of (Integer, Integer), Char)
@@ -123,6 +254,9 @@ Public Class SpatialZone
 
     '=======================
     Public Sub SetGutterVisible(row As Integer, col As Integer, side As String, visible As Boolean)
+        ' Its own door: this adds objects to shared structure 11002 without
+        ' passing through UpdateMargins, so the guard there does not cover it.
+        If _disposed Then Return
         Dim seg = Me.FontSegmenter.GetSegment(row, col)
         Dim above As List(Of (Integer, Integer)) = Nothing
         Dim below As List(Of (Integer, Integer)) = Nothing
@@ -162,7 +296,7 @@ Public Class SpatialZone
                         Dim idx = collectedGutterPoints.IndexOf((xyz.Item1, xyz.Item2, xyz.Item3))
                         If idx >= 0 Then
                             Dim objId = collectedGutterObjectIds(idx)
-                            objectDictionary.TryRemove(objId, Nothing)
+                            RemoveObjectIdsFromStructure(gutterStructureId, New List(Of Integer) From {objId})
                             collectedGutterObjectIds.RemoveAt(idx)
                             collectedGutterPoints.RemoveAt(idx)
                         End If
@@ -222,25 +356,49 @@ Public Class SpatialZone
     Private topRightCornerCartesian As (Integer, Integer, Integer)
     Private bottomLeftCornerCartesian As (Integer, Integer, Integer)
     Private bottomRightCornerCartesian As (Integer, Integer, Integer)
+
+    ' The corners the standing triangles were built from. A separate copy is
+    ' needed because MapAndObject overwrites the four fields above before it
+    ' reaches UpdateCollisionTriangles.
+    Private trianglesStanding As Boolean = False
+    Private lastTriA, lastTriB, lastTriC, lastTriD As (Integer, Integer, Integer)
+
     Public Sub UpdateCollisionTriangles()
+        Dim a = topLeftCornerCartesian
+        Dim b = topRightCornerCartesian
+        Dim c = bottomRightCornerCartesian
+        Dim d = bottomLeftCornerCartesian
+
+        ' Same rectangle, same triangles. A TEXT CHANGE arrives here with the
+        ' corners unmoved, and rebuilding then bumps membershipVersion three
+        ' times, forces the frame build to re-snapshot every triangle set, drops
+        ' this set's sort score, and opens one frame of see-through - all to lay
+        ' down identical geometry. Scrolling makes text changes frequent, so
+        ' this guard now earns its keep several times a second.
+        If trianglesStanding AndAlso a.Equals(lastTriA) AndAlso b.Equals(lastTriB) AndAlso
+           c.Equals(lastTriC) AndAlso d.Equals(lastTriD) Then Return
+
         If collisionTriangleSetId > 0 Then
             RemoveAllTrianglesInSet(collisionTriangleSetId)
         End If
         If collisionTriangleSetId = 0 Then
             collisionTriangleSetId = GetNextUniqId()
         End If
-        Dim a = topLeftCornerCartesian
-        Dim b = topRightCornerCartesian
-        Dim c = bottomRightCornerCartesian
-        Dim d = bottomLeftCornerCartesian
         AddTriangle(a.Item1, a.Item2, a.Item3, b.Item1, b.Item2, b.Item3, c.Item1, c.Item2, c.Item3, collisionTriangleSetId)
         AddTriangle(a.Item1, a.Item2, a.Item3, c.Item1, c.Item2, c.Item3, d.Item1, d.Item2, d.Item3, collisionTriangleSetId)
+
+        lastTriA = a : lastTriB = b : lastTriC = c : lastTriD = d
+        trianglesStanding = True
     End Sub
 
     Public Sub RemoveCollisionTriangles()
         If collisionTriangleSetId > 0 Then
             RemoveAllTrianglesInSet(collisionTriangleSetId)
         End If
+        ' Clear the flag, or a zone that goes invalid and returns to the SAME
+        ' rectangle would match the remembered corners, skip the rebuild, and
+        ' never regain its triangles. The set id is kept and reused.
+        trianglesStanding = False
     End Sub
 
 
@@ -269,19 +427,97 @@ Public Class SpatialZone
     Private rightColumnMarginId As String
     Private topRowMarginId As String
     Private bottomRowMarginId As String
+
+    ' Nothing when the margin is missing or of the wrong kind.
+    Private Function MarginIndex(marginId As String, isColumn As Boolean) As Integer?
+        Dim info = marginMgr.GetMarginInfo(marginId)
+        If info Is Nothing Then Return Nothing
+        Dim want = If(isColumn, MarginType.ColumnMargin, MarginType.RowMargin)
+        If CType(info("Type"), MarginType) <> want Then Return Nothing
+        Return CType(If(isColumn, info("Column"), info("Row")), Integer?)
+    End Function
+
+    ' OnMarginChanged walks a snapshot of spatialZoneDict taken BEFORE this zone
+    ' left it, so the flag - not the removal - is what keeps the walk off a corpse.
+    Public Function IsBoundToMargin(marginId As String) As Boolean
+        If _disposed Then Return False
+        Return marginId = leftColumnMarginId OrElse marginId = rightColumnMarginId OrElse
+               marginId = topRowMarginId OrElse marginId = bottomRowMarginId
+    End Function
+
+    ' The margins moved beneath us: re-read the same ids and re-wrap.
+    Public Sub RefreshLayout()
+        If leftColumnMarginId Is Nothing Then Return
+        UpdateMargins(leftColumnMarginId, rightColumnMarginId, topRowMarginId, bottomRowMarginId)
+    End Sub
+
+    ' No rectangle at all. Numbers and seat preserved, version NOT bumped: no
+    ' wrap happened. Edge-triggered, so a margin nudged ten times over an
+    ' already-invalid zone publishes once.
+    Private Sub InvalidateLayout(reason As String)
+        Dim wasLive = _layoutLive
+        _layoutLive = False
+        ' The box and the triangles are siblings - both describe where the zone
+        ' physically is - so one cannot outlive the other. ComputeBoundingBoxAABB
+        ' would read the corner fields, which still hold the LAST VALID
+        ' rectangle, and the EventAggregator's 100ms poll would go on firing
+        ' Enter, Leave and clicks at a rectangle nothing draws. That is the zone
+        ' pool's hide state, so a hidden pooled zone was catching clicks at its
+        ' last visible position for as long as it stayed hidden.
+        BoundingBoxAABB = ((0, 0, 0), (0, 0, 0))
+        RemoveCollisionTriangles()
+        Console.WriteLine($"[SpatialZone] '{ID}' has no rectangle: {reason}")
+        If wasLive Then PublishLayoutChanged()
+    End Sub
+
+    ' One publish path for life and death both.
+    ' A LIVE zone retains, so a scrollbar(for example) loading later learns the standing
+    ' layout at once. A DEAD zone retires its retained value instead: an
+    ' obituary held for ever would be handed to a consumer who never knew the
+    ' zone, and he has nothing sensible to do with it.
+    Private Sub PublishLayoutChanged()
+        Dim agg = PluginHub.Fetch(Of Object)("EventAggregator")
+        If agg Is Nothing Then Return
+        Dim payload = New With {
+            .ZoneId = ID,
+            .LayoutVersion = LayoutVersion,
+            .LineCount = _documentLines.Count,
+            .VisibleLines = _visibleLines,
+            .MaxFirstVisibleLine = MaxFirstVisibleLine,
+            .LayoutLive = _layoutLive,
+            .Disposed = _disposed
+        }
+        If _disposed Then
+            PluginHub.Exec(agg, "ClearSticky", HostEvents.ZoneLayoutTopic(ID))
+            PluginHub.Exec(agg, "Publish", HostEvents.ZoneLayoutTopic(ID), payload)
+        Else
+            PluginHub.Exec(agg, "PublishSticky", HostEvents.ZoneLayoutTopic(ID), payload)
+        End If
+        PluginHub.Exec(agg, "Publish", HostEvents.SpatialZoneLayoutChanged, payload)
+    End Sub
+    ' THE FUNNEL. Text, RefreshLayout, ApplyMarginSet, SwitchToMarginSetA/B,
+    ' SwapToAlternateMarginSet and AssignMarginSet all arrive here, so one guard
+    ' closes every rebuild path. RefreshLayout needs no guard of its own.
     Public Sub UpdateMargins(leftId As String, rightId As String, topId As String, bottomId As String)
+        If _disposed Then Return
         RemoveAllZoneObjects() '* instead use DisposeZone()   *** WIP
         leftColumnMarginId = leftId
         rightColumnMarginId = rightId
         topRowMarginId = topId
         bottomRowMarginId = bottomId
 
-        leftColumnIndex = marginMgr.GetMarginInfo(leftColumnMarginId)("Column")
-        rightColumnIndex = marginMgr.GetMarginInfo(rightColumnMarginId)("Column")
-        topRowIndex = marginMgr.GetMarginInfo(topRowMarginId)("Row")
-        bottomRowIndex = marginMgr.GetMarginInfo(bottomRowMarginId)("Row")
+        ' Read all four before writing any.
+        Dim l = MarginIndex(leftId, True), r = MarginIndex(rightId, True)
+        Dim t = MarginIndex(topId, False), b = MarginIndex(bottomId, False)
+        If Not (l.HasValue AndAlso r.HasValue AndAlso t.HasValue AndAlso b.HasValue) Then
+            InvalidateLayout("a bound margin is missing, removed, or of the wrong kind")
+            Return
+        End If
 
-        'Console.WriteLine($"szLeft: {leftSide}, szRight: {rightSide}, szTop: {topSide}, szBottom: {bottomSide}")
+        leftColumnIndex = l.Value
+        rightColumnIndex = r.Value
+        topRowIndex = t.Value
+        bottomRowIndex = b.Value
         MapAndObject()
     End Sub
 
@@ -291,6 +527,10 @@ Public Class SpatialZone
             Return _text
         End Get
         Set(value As String)
+            If _disposed Then
+                Console.WriteLine($"[SpatialZone] '{ID}' is disposed; Text assignment refused.")
+                Exit Property
+            End If
             If _text <> value Then
                 _text = value
                 ' If margins are already set, redraw zone with new text
@@ -325,26 +565,22 @@ Public Class SpatialZone
         'Console.WriteLine("InitializeSortedSetIds time: " & elapsedMilliseconds & " ms")
     End Sub
 
-    ' IDs for each spatial zone element type
-    Public borderStructureId As Integer
-    Public gutterStructureId As Integer
-    Public fontStructureId As Integer
+    Public ReadOnly borderStructureId As Integer = GetNextUniqId()
+    Public ReadOnly gutterStructureId As Integer = GetNextUniqId()
+    Public ReadOnly fontStructureId As Integer = GetNextUniqId()
     Public Sub SendBorderObjectsToFactory() ' When sending objects to the factory, record the returned object ID:
-        borderStructureId = 11001
         For Each pt In collectedBorderPoints
             Dim objId As Integer = AddMyObjectToFactory(pt.Item1, pt.Item2, pt.Item3, borderStructureId)
             collectedBorderObjectIds.Add(objId)
         Next
     End Sub
     Public Sub SendGutterObjectsToFactory()
-        gutterStructureId = 11002
         For Each pt In collectedGutterPoints
             Dim objId As Integer = AddMyObjectToFactory(pt.Item1, pt.Item2, pt.Item3, gutterStructureId)
             collectedGutterObjectIds.Add(objId)
         Next
     End Sub
     Public Sub SendFontObjectsToFactory()
-        fontStructureId = 11003
         For Each pt In collectedFontPoints
             Dim objId As Integer = AddMyObjectToFactory(pt.Item1, pt.Item2, pt.Item3, fontStructureId)
             collectedFontObjectIds.Add(objId)
@@ -358,15 +594,9 @@ Public Class SpatialZone
     Public collectedGutterObjectIds As New List(Of Integer)
     Public collectedFontObjectIds As New List(Of Integer)
     Public Sub RemoveAllZoneObjects()
-        For Each objId In collectedBorderObjectIds
-            objectDictionary.TryRemove(objId, Nothing) ' IS THERE another Dict that holds the structure ID?
-        Next
-        For Each objId In collectedGutterObjectIds
-            objectDictionary.TryRemove(objId, Nothing)
-        Next
-        For Each objId In collectedFontObjectIds
-            objectDictionary.TryRemove(objId, Nothing)
-        Next
+        RemoveObjectIdsFromStructure(borderStructureId, collectedBorderObjectIds)
+        RemoveObjectIdsFromStructure(gutterStructureId, collectedGutterObjectIds)
+        RemoveObjectIdsFromStructure(fontStructureId, collectedFontObjectIds)
         collectedBorderObjectIds.Clear()
         collectedGutterObjectIds.Clear()
         collectedFontObjectIds.Clear()
@@ -374,82 +604,163 @@ Public Class SpatialZone
         collectedGutterPoints.Clear()
         collectedFontPoints.Clear()
     End Sub
-    'Public Sub DisposeZone() ' Cleans up all the objects/resources that zone managed
-    '    ' Remove all created objects from Program.vb global containers
-    '    If borderStructureId > 0 Then RemoveObjectsByStructureId(borderStructureId)
-    '    If gutterStructureId > 0 Then RemoveObjectsByStructureId(gutterStructureId)
-    '    If fontStructureId > 0 Then RemoveObjectsByStructureId(fontStructureId)
-    '    ' Remove any other references you keep elsewhere
-    '    collectedBorderObjectIds.Clear()
-    '    collectedGutterObjectIds.Clear()
-    '    collectedFontObjectIds.Clear()
-    '    collectedBorderPoints.Clear()
-    '    collectedGutterPoints.Clear()
-    '    collectedFontPoints.Clear()
-    'End Sub
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    ' RemoveAllZoneObjects prunes by object id so only this zone's own objects go.
+    ' structureDrawState is left ALONE for the same reason -
+    ' taking 11003 out of it would blind every other zone's text.
+    '
+    ' Idempotent by the first line, which also covers the case that matters:
+    ' disposal from inside a handler of this zone's own death notice.
+    ' _disposed FIRST, before any teardown, because OnMarginChanged walks a
+    ' snapshot of spatialZoneDict taken before this zone left it.
+    Public Sub DisposeZone()
+        If _disposed Then Return
+        _disposed = True
+
+        RemoveAllZoneObjects()
+        RemoveObjectsByStructureId(borderStructureId)
+        RemoveObjectsByStructureId(gutterStructureId)
+        RemoveObjectsByStructureId(fontStructureId)
+        RemoveCollisionTriangles()  ' this zone's own triangle set; ids are never reused
+
+        ' The document is the largest thing a zone holds - one _wrappedCharIndex
+        ' entry per character of the whole text. Empty collections, never
+        ' Nothing: a plugin holding a stale adapter enumerates nothing rather
+        ' than catching a NullReferenceException.
+        _documentLines = New List(Of String)
+        _wrappedCharIndex = New Dictionary(Of (Integer, Integer), Char)()
+        WrappedTextQueue = New Queue(Of String)()
+        wholeZoneCellDict = New Dictionary(Of (Integer, Integer), (List(Of (Integer, Integer)), List(Of (Integer, Integer))))
+        FontSegmenter = Nothing     ' safe: its only readers sit behind _visibleLines <= 0
+        _text = ""
+        _visibleLines = 0
+        _firstVisibleLine = 0
+        _layoutLive = False
+
+        ' A zone registered with RegisterZoneForMouseEvents is polled every
+        ' 100ms against this box. Left at its last value it would go on firing
+        ' Enter and Leave from a rectangle nobody draws. A point at the world
+        ' origin can only be hit by a ray passing exactly through it.
+        BoundingBoxAABB = ((0, 0, 0), (0, 0, 0))
+
+        ' Out of the registry BEFORE the notice, so a subscriber who reacts by
+        ' calling GetSpatialZone is told the truth: Nothing.
+        spatialZoneDict.TryRemove(ID, Nothing)
+
+        ' Disposal is not a wrap: LayoutVersion is NOT bumped, and the payload
+        ' carries the last real one.
+        PublishLayoutChanged()
+        Console.WriteLine($"[SpatialZone] '{ID}' disposed.")
+    End Sub
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     Public Property FontSegmenter As GridFontSegmenter ' FontSegmenter provides layout for maximal 5x7 cells in this zone
     Public WrappedTextQueue As Queue(Of String)
     Public wholeZoneCellDict As Dictionary(Of (Integer, Integer), (List(Of (Integer, Integer)), List(Of (Integer, Integer))))
+    ' Wrap the whole text, then draw the window.
     Public Sub ProduceFontInGrid()
-        ' Default (bordered mode):
-        'FontSegmenter = New GridFontSegmenter(Me)
-        ' Fullscreen mode:
-        'FontSegmenter = New GridFontSegmenter(Me, fullscreenMode:=True)
+        Dim segCols = FontSegmenter.SegmentColumns
+        Dim segRows = FontSegmenter.SegmentRows
+        _visibleLines = Math.Max(0, segRows)
+        _documentLines = New List(Of String)
 
-        ' Example: your text (could come from anywhere)
-        Dim inputText2 As String = "Hello world!  This is a   test." & vbCrLf & vbCrLf & "Second paragraph,  with tabs	and  spaces."
+        ' Split unchanged: vbCrLf first so CRLF is one break, None so blank
+        ' entries survive. Only the empty string is answered here - "".Split
+        ' yields one entry and the wrapper returns a blank row, but an empty
+        ' document must count 0 lines.
+        Dim src = If(_text, "")
+        If src.Length > 0 AndAlso segCols >= 1 AndAlso segRows >= 1 Then
+            Dim inputLines = src.Split({vbCrLf, vbLf, vbCr}, StringSplitOptions.None).ToList()
+            _documentLines.AddRange(WordWrapToQueue(inputLines, segCols, segRows))
+        End If
 
+        ' Clamp to the new foot, never reset to 0.
+        _firstVisibleLine = Math.Min(_firstVisibleLine, MaxFirstVisibleLine)
 
-        ' Use the .Text property as the source for the displayed string
-        Dim inputText As String = Me.Text
-        ' Prepare the input as a list of lines, preserving all blank lines and whitespace
-        Dim inputLines As List(Of String) = inputText.Split({vbCrLf, vbLf, vbCr}, StringSplitOptions.None).ToList()
-
-        ' Use your segment grid as limits
-        Dim segCols As Integer = FontSegmenter.SegmentColumns ' see comment above. we are not making new so how to FS?
-        Dim segRows As Integer = FontSegmenter.SegmentRows    ' ** FS could also just give a window an extra pixel per side.  (this is done)
-
-        WrappedTextQueue = WordWrapToRowLimitedQueue(
-        inputLines,      ' ^^ use WordWrapToQueue if you want all lines from input text
-        segCols,         ' characters per line
-        segRows)          ' number of lines     
-
-        Dim fontFolderPath As String = "C:\Users\Administrator\mc\plugins\CommandHelper\notes\Font5x7"
-        Dim fontCharMap As CharacterMap = LoadCharacterMapFromFiles(fontFolderPath)
-
-        wholeZoneCellDict = BuildZoneFontPixelDictionary(Me, fontCharMap)
-
-        ' Loop through every cell in the spatial zone
-        For Each cellKey In wholeZoneCellDict.Keys
-            Dim ones = wholeZoneCellDict(cellKey).Item2  ' Item2 is the ON (white) pixel list
-
-            ' Select the correct panel grid for this zone's panel
-            Dim panelGrid As Dictionary(Of (Integer, Integer), (Integer, Integer, Integer)) = GetPanelGrid()
-
-            If panelGrid IsNot Nothing Then
-                For Each rc In ones
-                    If panelGrid.ContainsKey(rc) Then
-                        Dim xyz As (Integer, Integer, Integer) = panelGrid(rc)
-                        collectedFontPoints.Add((xyz.Item1, xyz.Item2, xyz.Item3))
-                    End If
-                Next
-            End If
-
-        Next
-        ' --------------------------------------------------
-        '  STEP 2: Build the per‐cell wrapped‐text character index
-        '  This runs immediately after you set WrappedTextQueue
+        ' Absolute over the whole document, not the window. A blank row adds no
+        ' entry but still advances r, so blank lines hold their place.
         _wrappedCharIndex = New Dictionary(Of (Integer, Integer), Char)()
-        Dim wrappedLines() As String = WrappedTextQueue.ToArray()
-        For r As Integer = 0 To wrappedLines.Length - 1
-            Dim line As String = wrappedLines(r)
-            For c As Integer = 0 To line.Length - 1
+        For r = 0 To _documentLines.Count - 1
+            Dim line = _documentLines(r)
+            For c = 0 To line.Length - 1
                 _wrappedCharIndex((r, c)) = line(c)
             Next
         Next
-        ' --------------------------------------------------
 
+        WrappedTextQueue = New Queue(Of String)(_documentLines)
+        _layoutLive = True
+        Interlocked.Increment(_layoutVersion)
+        DrawVisibleWindow()
+    End Sub
+
+    ' The only caller of SendFontObjectsToFactory.
+    Private Sub DrawVisibleWindow()
+        If _visibleLines <= 0 Then Return
+        wholeZoneCellDict = BuildZoneFontPixelDictionary(Me, GetFontCharMap(), _documentLines, _firstVisibleLine)
+        Dim grid = GetPanelGrid()
+        For Each cellKey In wholeZoneCellDict.Keys
+            For Each rc In wholeZoneCellDict(cellKey).Item2
+                Dim xyz As (Integer, Integer, Integer)
+                If grid.TryGetValue(rc, xyz) Then collectedFontPoints.Add(xyz)
+            Next
+        Next
+        SendFontObjectsToFactory()
+    End Sub
+
+    ' Valid rectangle, no room for one glyph cell. A completed pass, so the
+    ' version bumps: the numbers must not describe a layout that is gone.
+    Private Sub ClearLayout()
+        _documentLines = New List(Of String)
+        _wrappedCharIndex = New Dictionary(Of (Integer, Integer), Char)()
+        WrappedTextQueue = New Queue(Of String)()
+        _visibleLines = 0
+        _firstVisibleLine = 0
+        _layoutLive = False
+        Interlocked.Increment(_layoutVersion)
     End Sub
 
 
@@ -546,12 +857,10 @@ Public Class SpatialZone
     Private borderTopPoints As List(Of (Integer, Integer))
     Private borderBottomPoints As List(Of (Integer, Integer))
     Sub MapAndObject() ' Maps the corners and borders of the zone to 3D coordinates and adds objects for visualization.  
-        If mapCheck() Then
-            'Console.WriteLine("Map check passed: all conditions are satisfied.")
-        Else
-            BoundingBoxAABB = ComputeBoundingBoxAABB()
-            RemoveCollisionTriangles()
-            Console.WriteLine("Map check failed: one or more conditions are not satisfied.")
+        If Not mapCheck() Then
+            ' Left past right, top past bottom, or four sides on different
+            ' panels - the last being what a MarginJump across panels produces.
+            InvalidateLayout("margins out of order, or spanning more than one panel")
             Return
         End If
 
@@ -611,10 +920,10 @@ Public Class SpatialZone
 
         If segmenterHasSpace AndAlso fitsGutteredCell Then
             'Console.WriteLine("Drawing font and gutters.")
-            ProduceFontInGrid()
+            ProduceFontInGrid()   ' wraps AND sends the glyphs
             'AddAllGuttersToFactory()
-            SendFontObjectsToFactory()
         Else
+            ClearLayout()
             Console.WriteLine("Zone too small for font segment and gutters; only drawing border.") 'what if we are *fullscreen mode*?   (Done)
         End If
 
@@ -622,6 +931,10 @@ Public Class SpatialZone
         UpdateCollisionTriangles()
 
         BoundingBoxAABB = ComputeBoundingBoxAABB()
+
+        ' Last statement: everything above is settled, so a subscriber reading
+        ' this zone from inside the call sees the layout the payload describes.
+        PublishLayoutChanged()
     End Sub
     Private Function ComputeBoundingBoxAABB() As ((Integer, Integer, Integer), (Integer, Integer, Integer))
         Dim xs = {topLeftCornerCartesian.Item1, topRightCornerCartesian.Item1, bottomRightCornerCartesian.Item1, bottomLeftCornerCartesian.Item1}

@@ -3,6 +3,7 @@
 Imports System.Collections.Concurrent
 Imports System.Collections.Immutable
 Imports System.IO
+Imports System.IO.Compression
 Imports System.Net
 Imports System.Numerics
 Imports System.Text
@@ -319,6 +320,45 @@ Public Module Module1
     ' not the live count.
     Private frameTriangles As FrameTriangle() = Array.Empty(Of FrameTriangle)()
 
+    ' Per-frame copy of a MyObject; plugins mutate the live one on their own threads. Keep it free of
+    ' reference-type fields, or the GC must scan the buffers below. X/Y/Z may straddle one UpdateLocation.
+    Private Structure FrameObject
+        Public UniqIdentifier As Integer
+        Public StructureId As Integer
+        Public X, Y, Z As Long
+        Public ColorOverride As ObjectColor?
+
+        Public Sub New(o As MyObject)
+            UniqIdentifier = o.UniqIdentifier
+            StructureId = o.StructureId
+            Dim loc = o.Location
+            X = loc.X
+            Y = loc.Y
+            Z = loc.Z
+            ColorOverride = o.ColorOverride
+        End Sub
+    End Structure
+
+    ' Reused buffers (grow, never shrink). Read only up to the matching count; .Length is capacity.
+    Private frameObjectsWCS As FrameObject() = Array.Empty(Of FrameObject)()
+    Private frameObjectCountWCS As Integer = 0
+    Private frameObjectsUCS As FrameObject() = Array.Empty(Of FrameObject)()
+    Private frameObjectCountUCS As Integer = 0
+
+    ' Calls neither Count nor IsEmpty: each can seize every bucket lock and stall plugin writers.
+    ' Grows in the loop where the triangle fill drops overflow: enumeration runs in bucket order, so a
+    ' drop could lose a long-standing object and blank its cell for a frame.
+    Private Sub SnapshotObjects(source As ConcurrentDictionary(Of Integer, MyObject),
+                                ByRef buffer As FrameObject(), ByRef count As Integer)
+        Dim idx As Integer = 0
+        For Each kvp In source
+            If idx = buffer.Length Then ReDim Preserve buffer(Math.Max(64, buffer.Length * 2) - 1)
+            buffer(idx) = New FrameObject(kvp.Value)
+            idx += 1
+        Next
+        count = idx
+    End Sub
+
 
 
 
@@ -502,8 +542,7 @@ Public Module Module1
     Private responseString As String = ""
     Private responseReady As Boolean = False
     Private processingLock As New Object()
-    Private processingCompletion As New ManualResetEvent(False)
-    Dim processingTask As Task = Nothing
+
 
     Sub Main()
 
@@ -545,9 +584,10 @@ Public Module Module1
 
         SyncLock processingLock
             responseReady = False
-            processingCompletion.Reset()
         End SyncLock
-        processingTask = Task.Run(Sub() ProcessData())
+        Task.Run(Sub() ProcessData())
+
+
 
         ' Start HTTP server on its own thread
         Dim httpThread As New Thread(Sub() RunHttpServer(apiImpl, pluginManager, marginMgr))
@@ -561,9 +601,26 @@ Public Module Module1
             Thread.Sleep(1000)
         End While
     End Sub
+
+
+
+
+
+    ' Consecutive failed requests; logged as failedFrames is, for the same reason.
+    Private failedRequests As Integer = 0
+
+    ' Longest a request waits for the frame in progress: far past any sound frame. A longer one gets 429.
+    Private Const FrameWaitMs As Integer = 1000
+
+    ' A smaller reply goes unpacked: below this, gzip's own framing and header outweigh what it saves.
+    Private Const GzipMinBytes As Integer = 150
+
+
+
+
     Sub RunHttpServer(apiImpl As CurrentApiImpl, pluginManager As PluginManager, marginMgr As Margins.MarginManager)
         Dim listener As New HttpListener()
-        listener.Prefixes.Add("http://127.0.0.1:8080/")
+        listener.Prefixes.Add("http://+:8080/")
         listener.Start()
         Console.WriteLine("Server started. Listening for requests...")
 
@@ -572,150 +629,229 @@ Public Module Module1
             Dim request As HttpListenerRequest = context.Request
             Dim response As HttpListenerResponse = context.Response
 
-            If request.HttpMethod = "POST" AndAlso request.Url.LocalPath = "/data" Then
-                Dim canRespondNow As Boolean
+            ' An uncaught throw on this thread ends the whole process, so each request is caught here.
+            ' GetContext stays outside: if the listener itself fails, nothing in this loop can mend it.
+            Dim delivered As Boolean = False
+            Try
+                If request.HttpMethod = "POST" AndAlso request.Url.LocalPath = "/data" Then
+                    Dim canRespondNow As Boolean
 
-                SyncLock processingLock
-                    canRespondNow = responseReady
-                End SyncLock
+                    ' Hold the request until the frame in progress is done, instead of answering 429 at once.
+                    ' The client keeps one request out at a time, so a frame slower than its 50 ms poll goes
+                    ' out the moment it is ready, not at the next poll. Past FrameWaitMs: 429, as before.
+                    SyncLock processingLock
+                        If Not responseReady Then Monitor.Wait(processingLock, FrameWaitMs)
+                        canRespondNow = responseReady
+                    End SyncLock
 
-                If Not canRespondNow Then
-                    response.StatusCode = 429 ' 429-Client is making requests too fast.
-                    Dim errBytes = Encoding.UTF8.GetBytes("Server busy or not ready")
-                    response.ContentLength64 = errBytes.Length
-                    response.OutputStream.Write(errBytes, 0, errBytes.Length)
+
+                    If Not canRespondNow Then
+                        response.StatusCode = 429 ' 429-Client is making requests too fast.
+                        Dim errBytes = Encoding.UTF8.GetBytes("Server busy or not ready")
+                        response.ContentLength64 = errBytes.Length
+                        response.OutputStream.Write(errBytes, 0, errBytes.Length)
+                        response.OutputStream.Close()
+                        response.Close()
+                        Continue While
+                    End If
+
+
+
+                    Using reader As New StreamReader(request.InputStream, Encoding.UTF8)
+                        Dim jsonString As String = reader.ReadToEnd()
+                        Dim jsonDocument As JsonDocument = JsonDocument.Parse(jsonString)
+                        Dim rootElement As JsonElement = jsonDocument.RootElement
+
+                        ' Short keys keep the request small. Each value is the client's own string, unrounded:
+                        ' p observerLocation, c observedLocation, e gazeEye, d gazeDir, v gazeValid. The client's
+                        ' "w" (its world) is not read, as gazeWorld never was.
+                        observerLocation = JsonElementToString(rootElement.GetProperty("p"))
+                        observedLocation = JsonElementToString(rootElement.GetProperty("c"))
+                        gazeEyeStr = JsonElementToString(rootElement.GetProperty("e"))
+                        gazeDirStr = JsonElementToString(rootElement.GetProperty("d"))
+                        gazeValidStr = JsonElementToString(rootElement.GetProperty("v"))
+
+                        ' An event comes as [value, idemp]. The client leaves a pair out only when both are exactly
+                        ' its idle values, the same ones set here, so each field always holds what the client
+                        ' holds, as when all six came every time. A coordinate set without its idemp still comes.
+
+                        Dim ev As JsonElement
+                        If rootElement.TryGetProperty("m", ev) Then
+                            mccommand = JsonElementToString(ev(0))
+                            mccommandidemp = JsonElementToString(ev(1))
+                        Else
+                            mccommand = "dummy data"
+                            mccommandidemp = "clear"
+                        End If
+                        If rootElement.TryGetProperty("r", ev) Then
+                            rightclickcoord = JsonElementToString(ev(0))
+                            rightlickidemp = JsonElementToString(ev(1))
+                        Else
+                            rightclickcoord = "dummy data"
+                            rightlickidemp = "clear"
+                        End If
+                        If rootElement.TryGetProperty("l", ev) Then
+                            leftclickcoord = JsonElementToString(ev(0))
+                            leftlickidemp = JsonElementToString(ev(1))
+                        Else
+                            leftclickcoord = "dummy data"
+                            leftlickidemp = "clear"
+                        End If
+
+                        ' "s" comes only while the client asks for a resync: the cells it had drawn when it asked.
+                        ' Not an array means a stray old-style flag; skipped, so it cannot fail every request.
+                        Dim cellsEl As JsonElement
+                        If rootElement.TryGetProperty("s", cellsEl) AndAlso cellsEl.ValueKind = JsonValueKind.Array Then
+                            Dim cells As New List(Of (Double, Double, Double))()
+                            For Each item In cellsEl.EnumerateArray()
+                                Dim cell As (Double, Double, Double)
+                                If TryParseTriple(JsonElementToString(item), cell) Then cells.Add(cell)
+                            Next
+                            resyncCells = cells
+                            resyncRequested = True
+                            Console.WriteLine($"[HTTP] Resync requested; the client reports {cells.Count} drawn cell(s).")
+                        End If
+
+
+
+
+
+
+                    End Using
+
+
+                    'If Not mccommandidemp = "clear" AndAlso Not mccommandidemp = "dummy data" AndAlso Not mccommandidemp = lastMccommandIdemp Then
+                    '    Console.WriteLine("command idemp")
+                    '    Console.WriteLine(mccommandidemp)
+                    '    lastMccommandIdemp = mccommandidemp
+                    'End If
+
+
+
+
+
+
+
+
+                    ' Right Click Idemp
+                    If Not rightlickidemp = "clear" AndAlso Not rightlickidemp = "dummy data" AndAlso Not rightlickidemp = lastRightclickIdemp Then
+                        Console.WriteLine("right click idemp")
+                        Console.WriteLine(rightlickidemp)
+                        lastRightclickIdemp = rightlickidemp
+
+                        ' Parse observed location
+                        Dim coords = observedLocation.Split(","c)
+                        Dim x = CInt(coords(0))
+                        Dim y = CInt(coords(1))
+                        Dim z = CInt(coords(2))
+
+                        ' Get cell info
+                        Dim cellResult = GetCellFromWorld(panelData, x, y, z)
+
+                        TryAcquireEventAggregator()
+                        CallEventAggregator("NotifyMouseClickRight", cellResult.Panel, cellResult.Row, cellResult.Col, cellResult.Found)
+                    End If
+
+                    ' Left Click Idemp
+                    If Not leftlickidemp = "clear" AndAlso Not leftlickidemp = "dummy data" AndAlso Not leftlickidemp = lastLeftclickIdemp Then
+                        Console.WriteLine("left click idemp")
+                        Console.WriteLine(leftlickidemp)
+                        lastLeftclickIdemp = leftlickidemp
+
+                        ' Parse observed location
+                        Dim coords = observedLocation.Split(","c)
+                        Dim x = CInt(coords(0))
+                        Dim y = CInt(coords(1))
+                        Dim z = CInt(coords(2))
+
+                        ' Get cell info
+                        Dim cellResult = GetCellFromWorld(panelData, x, y, z)
+
+                        TryAcquireEventAggregator()
+                        CallEventAggregator("NotifyMouseClickLeft", cellResult.Panel, cellResult.Row, cellResult.Col, cellResult.Found)
+                    End If
+
+
+
+
+
+
+
+                    Dim buffer As Byte() = Encoding.UTF8.GetBytes(responseString)
+                    ' Packed only for a client that asks for it. CommandHelper's http_request asks for gzip by
+                    ' default and unpacks it in Java on its request thread, so the server thread pays nothing.
+                    ' Optimal over Fastest: about a seventh smaller, for about 0.1 ms more on a usual frame.
+                    Dim acceptEncoding = request.Headers("Accept-Encoding")
+                    If buffer.Length >= GzipMinBytes AndAlso acceptEncoding IsNot Nothing AndAlso acceptEncoding.Contains("gzip") Then
+                        Using packed As New MemoryStream()
+                            Using gz As New GZipStream(packed, CompressionLevel.Optimal)
+                                gz.Write(buffer, 0, buffer.Length)
+                            End Using
+                            buffer = packed.ToArray()
+                        End Using
+                        response.AddHeader("Content-Encoding", "gzip")
+                    End If
+                    response.ContentLength64 = buffer.Length
+
+                    response.OutputStream.Write(buffer, 0, buffer.Length)
                     response.OutputStream.Close()
                     response.Close()
-                    Continue While
+                    delivered = True
+
+                    ' Ready: handle request 
+                    'HandleMCCommand(zone, apiImpl, pluginManager, marginMgr)
+                    'HandleMCCommand(apiImpl, pluginManager, marginMgr)
+
+
+                    If Not String.IsNullOrEmpty(mccommandidemp) AndAlso mccommandidemp <> "clear" AndAlso mccommandidemp <> lastMccommandIdemp Then
+                        'Console.WriteLine(mccommand)
+                        ' Marked before running, as the clicks are: a command that throws is dropped, not
+                        ' run again on each request until the client's ack lands.
+                        lastMccommandIdemp = mccommandidemp
+                        HandleMCCommand(apiImpl, pluginManager, marginMgr)
+                        ' Optionally: clear mccommand value here if you want
+                        mccommand = "dummy data"
+                    End If
+
+
+
+
+                    fillUserCoordinates(observerLocation)
+
+                    'Console.WriteLine("[DEBUG] observerLocation: " & observerLocation)
+                    'Console.WriteLine("[DEBUG] observedLocation: " & observedLocation)
+                    'Console.WriteLine("[DEBUG] userCoordinates: " & userCoordinates.ToString())
+                    ' |== Cursor ==|
+                    ' Save and compute all info under the "last" key (or use session/user id if desired)
+                    'UpdateObserverVectorData(userCoordinates, observedLocation)
+                    'PrintObserverVectorData()
+                    ' |============|
+
+                Else
+                    response.StatusCode = 404
+                    response.Close()
                 End If
 
-
-
-                Using reader As New StreamReader(request.InputStream, Encoding.UTF8)
-                    Dim jsonString As String = reader.ReadToEnd()
-                    Dim jsonDocument As JsonDocument = JsonDocument.Parse(jsonString)
-                    Dim rootElement As JsonElement = jsonDocument.RootElement
-
-                    observerLocation = JsonElementToString(rootElement.GetProperty("observerLocation"))
-                    observedLocation = JsonElementToString(rootElement.GetProperty("observedLocation"))
-                    mccommand = JsonElementToString(rootElement.GetProperty("mccommand"))
-                    mccommandidemp = JsonElementToString(rootElement.GetProperty("mccommandidemp"))
-                    rightclickcoord = JsonElementToString(rootElement.GetProperty("rightclickcoord"))
-                    rightlickidemp = JsonElementToString(rootElement.GetProperty("rightlickidemp"))
-                    leftclickcoord = JsonElementToString(rootElement.GetProperty("leftclickcoord"))
-                    leftlickidemp = JsonElementToString(rootElement.GetProperty("leftlickidemp"))
-
-                    gazeEyeStr = JsonElementToString(rootElement.GetProperty("gazeEye"))
-                    gazeDirStr = JsonElementToString(rootElement.GetProperty("gazeDir"))
-                    gazeValidStr = JsonElementToString(rootElement.GetProperty("gazeValid"))
-
-
-
-
-                End Using
-
-
-                'If Not mccommandidemp = "clear" AndAlso Not mccommandidemp = "dummy data" AndAlso Not mccommandidemp = lastMccommandIdemp Then
-                '    Console.WriteLine("command idemp")
-                '    Console.WriteLine(mccommandidemp)
-                '    lastMccommandIdemp = mccommandidemp
-                'End If
-
-
-
-
-
-
-
-
-                ' Right Click Idemp
-                If Not rightlickidemp = "clear" AndAlso Not rightlickidemp = "dummy data" AndAlso Not rightlickidemp = lastRightclickIdemp Then
-                    Console.WriteLine("right click idemp")
-                    Console.WriteLine(rightlickidemp)
-                    lastRightclickIdemp = rightlickidemp
-
-                    ' Parse observed location
-                    Dim coords = observedLocation.Split(","c)
-                    Dim x = CInt(coords(0))
-                    Dim y = CInt(coords(1))
-                    Dim z = CInt(coords(2))
-
-                    ' Get cell info
-                    Dim cellResult = GetCellFromWorld(panelData, x, y, z)
-
-                    TryAcquireEventAggregator()
-                    CallEventAggregator("NotifyMouseClickRight", cellResult.Panel, cellResult.Row, cellResult.Col, cellResult.Found)
+                If failedRequests > 0 Then
+                    Console.WriteLine($"[HTTP] Recovered after {failedRequests} failed request(s).")
+                    failedRequests = 0
                 End If
+            Catch ex As Exception
+                failedRequests += 1
+                If failedRequests = 1 Then Console.WriteLine($"[HTTP] Request failed; later failures in this run are counted, not shown: {ex}")
+                If Not delivered Then response.Abort()
+            End Try
 
-                ' Left Click Idemp
-                If Not leftlickidemp = "clear" AndAlso Not leftlickidemp = "dummy data" AndAlso Not leftlickidemp = lastLeftclickIdemp Then
-                    Console.WriteLine("left click idemp")
-                    Console.WriteLine(leftlickidemp)
-                    lastLeftclickIdemp = leftlickidemp
+            ' Start the next frame only once this one reached the wire. Until then each request is sent the
+            ' same frame again, which is harmless: every entry in a frame is an absolute block set.
+            If Not delivered Then Continue While
 
-                    ' Parse observed location
-                    Dim coords = observedLocation.Split(","c)
-                    Dim x = CInt(coords(0))
-                    Dim y = CInt(coords(1))
-                    Dim z = CInt(coords(2))
+            ' Trigger pre-processing of the next frame
+            SyncLock processingLock
+                responseReady = False
+            End SyncLock
+            Task.Run(Sub() ProcessData())
 
-                    ' Get cell info
-                    Dim cellResult = GetCellFromWorld(panelData, x, y, z)
-
-                    TryAcquireEventAggregator()
-                    CallEventAggregator("NotifyMouseClickLeft", cellResult.Panel, cellResult.Row, cellResult.Col, cellResult.Found)
-                End If
-
-
-
-
-
-
-
-                Dim buffer As Byte() = Encoding.UTF8.GetBytes(responseString)
-                response.ContentLength64 = buffer.Length
-                response.OutputStream.Write(buffer, 0, buffer.Length)
-                response.OutputStream.Close()
-                response.Close()
-
-                ' Ready: handle request 
-                'HandleMCCommand(zone, apiImpl, pluginManager, marginMgr)
-                'HandleMCCommand(apiImpl, pluginManager, marginMgr)
-
-
-                If Not String.IsNullOrEmpty(mccommandidemp) AndAlso mccommandidemp <> "clear" AndAlso mccommandidemp <> lastMccommandIdemp Then
-                    'Console.WriteLine(mccommand)
-                    HandleMCCommand(apiImpl, pluginManager, marginMgr)
-                    lastMccommandIdemp = mccommandidemp
-                    ' Optionally: clear mccommand value here if you want
-                    mccommand = "dummy data"
-                End If
-
-
-
-
-                fillUserCoordinates(observerLocation)
-
-                'Console.WriteLine("[DEBUG] observerLocation: " & observerLocation)
-                'Console.WriteLine("[DEBUG] observedLocation: " & observedLocation)
-                'Console.WriteLine("[DEBUG] userCoordinates: " & userCoordinates.ToString())
-                ' |== Cursor ==|
-                ' Save and compute all info under the "last" key (or use session/user id if desired)
-                'UpdateObserverVectorData(userCoordinates, observedLocation)
-                'PrintObserverVectorData()
-                ' |============|
-
-                ' Trigger pre-processing of the next frame
-                SyncLock processingLock
-                    responseReady = False
-                    processingCompletion.Reset()
-                End SyncLock
-                processingTask = Task.Run(Sub() ProcessData())
-
-            Else
-                response.StatusCode = 404
-                response.Close()
-            End If
         End While
     End Sub
 
@@ -790,6 +926,12 @@ Public Module Module1
     Private frameIsInteriorB As New Dictionary(Of (Double, Double, Double), Boolean)()
     Private useBufferA As Boolean = True
 
+    ' A client's resync request: set by the HTTP thread, consumed by the next frame to commit. No lock:
+    ' the HTTP thread reads a request only while no frame is being built (responseReady is True).
+    Private resyncRequested As Boolean = False
+    Private resyncCells As List(Of (Double, Double, Double)) = Nothing
+
+
     ' Cached output StringBuilder
     Private CachedOutputBuilder As New StringBuilder()
 
@@ -835,24 +977,31 @@ Public Module Module1
     ' PROCESS DATA — 
     ' ═══════════════════════════════════════════════════════════════════════════
 
+    ' Consecutive failed frames. The first of a run is logged in full and the rest only counted: a fault
+    ' that repeats every frame would otherwise bury the console at the poll rate.
+    Private failedFrames As Integer = 0
+
     Public Sub ProcessData()
-        '-----------------------------------------------------------------------
-        ' OBSERVER SETTLING — detect when player stops moving
-        '-----------------------------------------------------------------------
-        If lastRawInputCoordinates.Equals(lastInputCoordinates) Then
-            stationaryFrameCount += 1
-            If stationaryFrameCount >= requiredStationaryFrames Then
-                userCoordinates = lastRawInputCoordinates
+        ' The Finally sets responseReady on every exit. Without it, one throw left the flag False for good:
+        ' this Task faulted unseen and the HTTP thread answered 429 for ever.
+        Try
+            '-----------------------------------------------------------------------
+            ' OBSERVER SETTLING — detect when player stops moving
+            '-----------------------------------------------------------------------
+            If lastRawInputCoordinates.Equals(lastInputCoordinates) Then
+                stationaryFrameCount += 1
+                If stationaryFrameCount >= requiredStationaryFrames Then
+                    userCoordinates = lastRawInputCoordinates
+                End If
+            Else
+                stationaryFrameCount = 1
             End If
-        Else
-            stationaryFrameCount = 1
-        End If
-        lastInputCoordinates = lastRawInputCoordinates
+            lastInputCoordinates = lastRawInputCoordinates
 
-        UpdateObserverVectorData(userCoordinates, observedLocation)
+            UpdateObserverVectorData(userCoordinates, observedLocation)
 
 
-        UpdateGazeRay()
+            UpdateGazeRay()
 
 
 
@@ -861,29 +1010,46 @@ Public Module Module1
 
 
 
-        '-----------------------------------------------------------------------
-        ' SNAPSHOTS — fast copies for parallel processing
-        '-----------------------------------------------------------------------
-        Dim objectDictSnapshot = New Dictionary(Of Integer, MyObject)(objectDictionary)
-        Dim objectDictSnapshot_UCS = New Dictionary(Of Integer, MyObject)(objectDictionary_UCS)
-        Dim structureDrawStateSnapshot = New Dictionary(Of Integer, Boolean)(structureDrawState)
-        Dim structureDrawStateSnapshot_UCS = New Dictionary(Of Integer, Boolean)(structureDrawState_UCS)
+            '-----------------------------------------------------------------------
+            ' SNAPSHOTS — fast copies for parallel processing
+            '-----------------------------------------------------------------------
+            Dim structureDrawStateSnapshot = New Dictionary(Of Integer, Boolean)(structureDrawState)
+            Dim structureDrawStateSnapshot_UCS = New Dictionary(Of Integer, Boolean)(structureDrawState_UCS)
 
-        responseString = GenerateResponseString(
-            objectDictSnapshot,
-            objectDictSnapshot_UCS,
-            structureDrawStateSnapshot,
-            structureDrawStateSnapshot_UCS
-        )
+            responseString = GenerateResponseString(
+                structureDrawStateSnapshot,
+                structureDrawStateSnapshot_UCS
+            )
 
-        ' Render debug info about triangle sorting to console (HUD)
-        ' ########################################################################## RenderTriangleSortDebugOverlay()
-        'RenderTriangleSortDebugOverlay()
+            If failedFrames > 0 Then
+                Console.WriteLine($"[ProcessData] Recovered after {failedFrames} failed frame(s).")
+                failedFrames = 0
+            End If
 
-        SyncLock processingLock
-            responseReady = True
-            processingCompletion.Set()
-        End SyncLock
+            ' Render debug info about triangle sorting to console (HUD)
+            ' ########################################################################## RenderTriangleSortDebugOverlay()
+            'RenderTriangleSortDebugOverlay()
+
+        Catch ex As Exception
+            ' Empty delta: the client holds its picture and the idemp echo stays current. Sound only because
+            ' GenerateResponseString swaps its buffers last, so a failed frame committed nothing. Clear the
+            ' builders first: a fault before GenerateResponseString leaves last frame's text in them.
+            failedFrames += 1
+            If failedFrames = 1 Then Console.WriteLine($"[ProcessData] Frame failed; empty deltas until one succeeds: {ex}")
+            For Each sb In CachedColorBuilders.Values
+                sb.Clear()
+            Next
+            responseString = TestBlocksPlusColors(CachedColorBuilders)
+
+
+        Finally
+            SyncLock processingLock
+                responseReady = True
+                ' Wakes the HTTP thread if a request waits for this frame.
+                Monitor.Pulse(processingLock)
+            End SyncLock
+        End Try
+
 
         ' Show the response string as it is in its deployed form
         'Console.WriteLine(responseString)
@@ -911,8 +1077,15 @@ Public Module Module1
     ' Cached static PanelBounds
     Private CachedPanelBounds As PanelBounds = Nothing
 
-    ' Cached StringBuilder dictionary for each ObjectColor
+    ' Cached StringBuilder dictionary for each ObjectColor, and for the two keys below
     Private CachedColorBuilders As Dictionary(Of ObjectColor, StringBuilder) = Nothing
+
+    ' Builder keys past the last real color, for glowstone inside the hollow and air on a panel. There each
+    ' differs from the background, so it gets a segment of its own that the client tracks as drawn. Keys
+    ' only: RecordResult lets no out-of-range color into a frame. They live in the dictionary so that every
+    ' clear of the builders clears them too.
+    Private Const GlowInHollow As ObjectColor = CType(MaxObjectColor + 1, ObjectColor)
+    Private Const AirOnPanel As ObjectColor = CType(MaxObjectColor + 2, ObjectColor)
 
 
 
@@ -950,6 +1123,8 @@ Public Module Module1
         For Each color As ObjectColor In colors
             dict(color) = New StringBuilder()
         Next
+        dict(GlowInHollow) = New StringBuilder()
+        dict(AirOnPanel) = New StringBuilder
 
         ' Assign to the cache
         CachedColorBuilders = dict
@@ -970,8 +1145,6 @@ Public Module Module1
     ' ═══════════════════════════════════════════════════════════════════════════
 
     Public Function GenerateResponseString(
-        objectDictSnap As Dictionary(Of Integer, MyObject),
-        objectDictSnap_UCS As Dictionary(Of Integer, MyObject),
         structureDrawState As Dictionary(Of Integer, Boolean),
         structureDrawState_UCS As Dictionary(Of Integer, Boolean)
     ) As String
@@ -1016,6 +1189,11 @@ Public Module Module1
         ' rebuilds per-set membership caches only when membershipVersion changed.
         '-----------------------------------------------------------------------
         PrepareFrameTrianglesAndScoring()
+        ' Objects are copied just after triangles, so occlusion tests near-simultaneous data. The draw-state
+        ' copies in ProcessData are older: a visibility change made between the two shows one frame late.
+
+        SnapshotObjects(objectDictionary, frameObjectsWCS, frameObjectCountWCS)
+        SnapshotObjects(objectDictionary_UCS, frameObjectsUCS, frameObjectCountUCS)
 
         '-----------------------------------------------------------------------
         ' OBSERVER POSITIONS — precompute in both CS — 
@@ -1054,67 +1232,72 @@ Public Module Module1
 
 
         '-----------------------------------------------------------------------
-        ' WCS OBJECT PROCESSING — original logic, uses cross-system ray check
+        ' WCS OBJECT PROCESSING — uses frozen FrameObject coordinates against frozen frameTriangles
         '-----------------------------------------------------------------------
-        Parallel.ForEach(objectDictSnap, Sub(objectKvp)
-                                             Dim obj = objectKvp.Value
+        Dim wcsObjects = frameObjectsWCS
+        Dim wcsCount = frameObjectCountWCS
+        Parallel.For(0, wcsCount, Sub(i)
+                                      Dim obj = wcsObjects(i)
 
-                                             ' Structure visibility check
-                                             Dim structureOnNow As Boolean = True
-                                             structureDrawState.TryGetValue(obj.StructureId, structureOnNow)
-                                             If Not structureOnNow Then Return
+                                      ' Structure visibility check. No entry means shown: TryGetValue writes False on a
+                                      ' miss, so the old "= True" never held and such objects were hidden.
+                                      Dim structureOnNow As Boolean
+                                      If structureDrawState.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return
 
-                                             Dim objWCS = (CDbl(obj.Location.X), CDbl(obj.Location.Y), CDbl(obj.Location.Z))
+                                      Dim objWCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
 
-                                             ' Ray obstruction check — MODIFIED: cross-system aware
-                                             If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
+                                      ' Ray obstruction check — MODIFIED: cross-system aware
+                                      If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
 
-                                             ' Interior check and panel intersection
-                                             Dim coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
-                                             If coord.Item1 = Integer.MinValue Then Return
+                                      ' Interior check and panel intersection
+                                      Dim coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
+                                      If coord.Item1 = Integer.MinValue Then Return
 
-                                             ' Record intersection
-                                             RecordResult(obj, coord, tempObjectsIntersectionDict, wcsResults, frameRanks)
-                                         End Sub)
+                                      ' Record intersection
+                                      RecordResult(obj, coord, tempObjectsIntersectionDict, wcsResults, frameRanks)
+                                  End Sub)
 
         '-----------------------------------------------------------------------
-        ' UCS OBJECT PROCESSING — 
+        ' UCS OBJECT PROCESSING — uses frozen FrameObject coordinates against frozen frameTriangles
         ' Objects stored in UCS space, transformed to WCS for panel intersection
         '-----------------------------------------------------------------------
-        Parallel.ForEach(objectDictSnap_UCS, Sub(objectKvp)
-                                                 Dim obj = objectKvp.Value
+        Dim ucsObjects = frameObjectsUCS
+        Dim ucsCount = frameObjectCountUCS
+        Parallel.For(0, ucsCount, Sub(i)
+                                      Dim obj = ucsObjects(i)
 
-                                                 ' Structure visibility check
-                                                 Dim structureOnNow As Boolean = True
-                                                 structureDrawState_UCS.TryGetValue(obj.StructureId, structureOnNow)
-                                                 If Not structureOnNow Then Return
+                                      ' Structure visibility check. No entry means shown: TryGetValue writes False on a
+                                      ' miss, so the old "= True" never held and such objects were hidden.
+                                      Dim structureOnNow As Boolean
+                                      If structureDrawState_UCS.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return
 
-                                                 ' Object coordinates in UCS space
-                                                 Dim objUCS = (CDbl(obj.Location.X), CDbl(obj.Location.Y), CDbl(obj.Location.Z))
-                                                 ' Transform to WCS for panel intersection
-                                                 Dim objWCS = CurrentUCS.ToWCS(objUCS)
 
-                                                 ' Ray obstruction check — cross-system
-                                                 If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
+                                      ' Object coordinates in UCS space
+                                      Dim objUCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
+                                      ' Transform to WCS for panel intersection
+                                      Dim objWCS = CurrentUCS.ToWCS(objUCS)
 
-                                                 ' Interior check in UCS space (virtual holodeck)
-                                                 Dim isInteriorUCS = objUCS.Item1 > uMinX AndAlso objUCS.Item1 < uMaxX AndAlso
-                               objUCS.Item2 > uMinY AndAlso objUCS.Item2 < uMaxY AndAlso
-                               objUCS.Item3 > uMinZ AndAlso objUCS.Item3 < uMaxZ
+                                      ' Ray obstruction check — cross-system
+                                      If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
 
-                                                 Dim coord As (Integer, Integer, Integer)
-                                                 If isInteriorUCS Then
-                                                     ' Interior: use transformed WCS position directly
-                                                     coord = (CInt(Math.Round(objWCS.Item1)), CInt(Math.Round(objWCS.Item2)), CInt(Math.Round(objWCS.Item3)))
-                                                 Else
-                                                     ' Exterior: compute panel intersection in WCS
-                                                     coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
-                                                     If coord.Item1 = Integer.MinValue Then Return
-                                                 End If
+                                      ' Interior check in UCS space (virtual holodeck)
+                                      Dim isInteriorUCS = objUCS.Item1 > uMinX AndAlso objUCS.Item1 < uMaxX AndAlso
+                                                          objUCS.Item2 > uMinY AndAlso objUCS.Item2 < uMaxY AndAlso
+                                                          objUCS.Item3 > uMinZ AndAlso objUCS.Item3 < uMaxZ
 
-                                                 ' Record intersection
-                                                 RecordResult(obj, coord, tempObjectsIntersectionDict, ucsResults, frameRanks)
-                                             End Sub)
+                                      Dim coord As (Integer, Integer, Integer)
+                                      If isInteriorUCS Then
+                                          ' Interior: use transformed WCS position directly
+                                          coord = (CInt(Math.Round(objWCS.Item1)), CInt(Math.Round(objWCS.Item2)), CInt(Math.Round(objWCS.Item3)))
+                                      Else
+                                          ' Exterior: compute panel intersection in WCS
+                                          coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
+                                          If coord.Item1 = Integer.MinValue Then Return
+                                      End If
+
+                                      ' Record intersection
+                                      RecordResult(obj, coord, tempObjectsIntersectionDict, ucsResults, frameRanks)
+                                  End Sub)
 
 
 
@@ -1187,15 +1370,39 @@ Public Module Module1
             End If
         Next
 
-        ' Output new, erased, or color-changed blocks
+        ' RESYNC — the client reported every cell it shows. Cells this host does not hold join the previous
+        ' picture (color 0 matches no real color), so the clear pass below removes them, and every current
+        ' cell is sent again. The request is reset only after the swap, so a failed frame keeps it.
+        Dim keyframe = resyncRequested
+        If keyframe Then
+            For Each cell In resyncCells
+                If Not previousFrameColorDict.ContainsKey(cell) Then
+                    previousFrameColorDict(cell) = CType(0, ObjectColor)
+                    Dim cx = CInt(cell.Item1), cy = CInt(cell.Item2), cz = CInt(cell.Item3)
+                    previousFrameIsInterior(cell) = cx > HollowMinX AndAlso cx < HollowMaxX AndAlso
+                                                    cy > HollowMinY AndAlso cy < HollowMaxY AndAlso
+                                                    cz > HollowMinZ AndAlso cz < HollowMaxZ
+                End If
+            Next
+        End If
+
+        ' Output new, erased, or color-changed blocks; on a resync, every block
         For Each currFrameEntry In currentFrameColorDict
             Dim coord = currFrameEntry.Key
             Dim colorNow = currFrameEntry.Value
             Dim colorPrev As ObjectColor = ObjectColor.Black
             Dim hadPrev = previousFrameColorDict.TryGetValue(coord, colorPrev)
-            If (Not hadPrev) OrElse (colorPrev <> colorNow) Then
-                colorBuilders(colorNow).Append(coord.Item1).Append(","c).Append(coord.Item2).Append(","c).Append(coord.Item3).Append(";"c)
+            If keyframe OrElse (Not hadPrev) OrElse (colorPrev <> colorNow) Then
+                ' Glowstone in the hollow and air on a panel are not background there. Their own segments let
+                ' the client track them; the Black and WhiteDim segments then hold background only, save
+                ' their test blocks.
+
+                Dim segment = colorNow
+                If colorNow = ObjectColor.Black AndAlso currentFrameIsInterior(coord) Then segment = GlowInHollow
+                If colorNow = ObjectColor.WhiteDim AndAlso Not currentFrameIsInterior(coord) Then segment = AirOnPanel
+                colorBuilders(segment).Append(coord.Item1).Append(","c).Append(coord.Item2).Append(","c).Append(coord.Item3).Append(";"c)
             End If
+
         Next
 
         ' Clear disappeared blocks: WhiteDim for interior, Black for panel
@@ -1211,10 +1418,17 @@ Public Module Module1
             End If
         Next
 
-        ' Swap buffers for next frame
-        useBufferA = Not useBufferA
+        ' Swap last: the swap commits this frame as the client's picture. Building the string first means a
+        ' throw leaves nothing committed, which ProcessData's empty-delta fallback relies upon.
+        Dim frameString = TestBlocksPlusColors(colorBuilders)
 
-        Return TestBlocksPlusColors(colorBuilders)
+        useBufferA = Not useBufferA
+        If keyframe Then
+            resyncRequested = False
+            resyncCells = Nothing
+        End If
+        Return frameString
+
     End Function
 
 
@@ -1233,9 +1447,40 @@ Public Module Module1
     ' COMPUTE FINAL COORD — 
     ' ═══════════════════════════════════════════════════════════════════════════
 
+
+
+
+
+    'Private Function ComputeFinalCoord(objPos As (Double, Double, Double), obsWCS As (Double, Double, Double),
+    '                                   bounds As PanelBounds, panelTypes As PanelType(), panelCount As Integer) As (Integer, Integer, Integer)
+    '    If Not (Math.Abs(objPos.Item1) <= MaxPlottable AndAlso Math.Abs(objPos.Item2) <= MaxPlottable AndAlso
+    '            Math.Abs(objPos.Item3) <= MaxPlottable) Then Return (Integer.MinValue, 0, 0)
+    '    Dim ix = CInt(objPos.Item1), iy = CInt(objPos.Item2), iz = CInt(objPos.Item3)
+
+
+    ' Past this an object lies on no panel and in no hollow (the Minecraft world ends at ±30,000,000),
+    ' and the Long distance sums below overflow near 1.75e9 and fail the whole frame. NaN fails too.
+    Private Const MaxPlottable As Double = 1000000000.0
+
     Private Function ComputeFinalCoord(objPos As (Double, Double, Double), obsWCS As (Double, Double, Double),
                                        bounds As PanelBounds, panelTypes As PanelType(), panelCount As Integer) As (Integer, Integer, Integer)
+        If Not (Math.Abs(objPos.Item1) <= MaxPlottable AndAlso Math.Abs(objPos.Item2) <= MaxPlottable AndAlso
+                Math.Abs(objPos.Item3) <= MaxPlottable) Then Return (Integer.MinValue, 0, 0)
         Dim ix = CInt(objPos.Item1), iy = CInt(objPos.Item2), iz = CInt(objPos.Item3)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         Dim ux = CInt(obsWCS.Item1), uy = CInt(obsWCS.Item2), uz = CInt(obsWCS.Item3)
 
         ' Interior check
@@ -1292,7 +1537,9 @@ Public Module Module1
     ' twice within one system's parallel pass, the higher-ranked color wins;
     ' equal ranks keep first-writer arrival order - the deliberate twinkle.
     ' WCS-over-UCS priority is untouched: it lives downstream in the merge.
-    Private Sub RecordResult(obj As MyObject, coord As (Integer, Integer, Integer),
+    ' obj must stay a FrameObject copy: ColorOverride is read three times below. On a live MyObject a
+    ' plugin clearing it between reads throws, faults ProcessData, and the server answers 429 for ever.
+    Private Sub RecordResult(obj As FrameObject, coord As (Integer, Integer, Integer),
                             intersections As ConcurrentDictionary(Of Integer, IntersectionHistory),
                             results As ConcurrentDictionary(Of (Double, Double, Double), ObjectColor),
                             ranks As Integer())
@@ -1363,6 +1610,41 @@ Public Module Module1
     ' ═══════════════════════════════════════════════════════════════════════════
     ' OUTPUT STRING — 
     ' ═══════════════════════════════════════════════════════════════════════════
+    ' New on every start of the host and sent in every reply, so a client can tell the host restarted and
+    ' has forgotten what it drew. Hex only, so it can never contain one of the reply's separators.
+    Private ReadOnly hostSession As String = Guid.NewGuid().ToString("N").Substring(0, 8)
+
+
+    ' The reply's segments in order, each color with the test blocks the original table gave it. The
+    ' client's block table follows this order by position, so the two change together. Yellow sits
+    ' third, out of enum order, as it always has. Segments 17 and 18 have no test blocks.
+    Private ReadOnly ReplySegments As (Color As ObjectColor, TestBlocks As String)() = {
+        (ObjectColor.Black, "-370,73,-200;-370,72,-200"),
+        (ObjectColor.White, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.Yellow, "-370,71,-200;-370,70,-200"),
+        (ObjectColor.WhiteDim, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.GreyLight, "-370,71,-200;-370,70,-200"),
+        (ObjectColor.Grey, "-370,73,-200;-370,72,-200"),
+        (ObjectColor.Brown, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.Red, "-370,71,-200;-370,70,-200"),
+        (ObjectColor.Orange, "-370,73,-200;-370,72,-200"),
+        (ObjectColor.Lime, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.Green, "-370,71,-200;-370,70,-200"),
+        (ObjectColor.Cyan, "-370,73,-200;-370,72,-200"),
+        (ObjectColor.BlueLight, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.Blue, "-370,71,-200;-370,70,-200"),
+        (ObjectColor.Purple, "-370,73,-200;-370,72,-200"),
+        (ObjectColor.Magenta, "-370,75,-200;-370,74,-200"),
+        (ObjectColor.Pink, "-370,71,-200;-370,70,-200"),
+        (GlowInHollow, Nothing),
+        (AirOnPanel, Nothing)}
+
+    ' Heartbeat: one reply in HeartbeatEvery carries one color's test blocks, the colors taken in turn, so
+    ' one pair of the six test blocks changes color about once a second at 20 frames a second, and the
+    ' other replies carry none. Every reply counts, a failed frame's empty delta too, as before.
+    Private Const HeartbeatEvery As Integer = 20
+    Private heartbeatTick As Integer = 0
+
     Private Function TestBlocksPlusColors(colorBuilders As Dictionary(Of ObjectColor, StringBuilder)) As String
         ' Reuse cached StringBuilder
         Dim sb As StringBuilder = CachedOutputBuilder
@@ -1375,97 +1657,34 @@ Public Module Module1
         sb.Append(rightlickidemp)
         sb.Append("!")
         sb.Append(leftlickidemp)
+        ' Fourth field: the host session, so the client can tell the host restarted.
+        sb.Append("!").Append(hostSession)
 
-        sb.Append("BEGIN")
+        sb.Append("BEGIN%")
 
-        ' — BLACK segment and its original test blocks —
-        sb.Append("%")
-        sb.Append(colorBuilders(ObjectColor.Black).ToString())
-        sb.Append("-370,73,-200;-370,72,-200")
+        ' The segment that carries this reply's test blocks, or -1. The first MaxObjectColor segments are
+        ' the colors that have them. The count wraps after one round of them, so it can never overflow.
+        Dim beat = If(heartbeatTick Mod HeartbeatEvery = 0, heartbeatTick \ HeartbeatEvery, -1)
+        heartbeatTick = (heartbeatTick + 1) Mod (HeartbeatEvery * MaxObjectColor)
 
-        ' — WHITE segment and its original test blocks —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.White).ToString())
-        sb.Append("-370,75,-200;-370,74,-200")
-
-        ' — YELLOW segment and its original test blocks —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Yellow).ToString())
-        sb.Append("-370,71,-200;-370,70,-200")
-
-        ' — WHITEDIM segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.WhiteDim).ToString())
-        sb.Append("-370,75,-200;-370,74,-200") ' using white coords for now
-
-        ' — GREYLIGHT segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.GreyLight).ToString())
-        sb.Append("-370,71,-200;-370,70,-200") ' using yellow coords for now
-
-        ' — GREY segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Grey).ToString())
-        sb.Append("-370,73,-200;-370,72,-200") ' using black coords for now
-
-        ' — BROWN segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Brown).ToString())
-        sb.Append("-370,75,-200;-370,74,-200") ' using white coords for now
-
-        ' — RED segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Red).ToString())
-        sb.Append("-370,71,-200;-370,70,-200") ' using yellow coords for now
-
-        ' — ORANGE segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Orange).ToString())
-        sb.Append("-370,73,-200;-370,72,-200") ' using black coords for now
-
-        ' — LIME segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Lime).ToString())
-        sb.Append("-370,75,-200;-370,74,-200") ' using white coords for now
-
-        ' — GREEN segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Green).ToString())
-        sb.Append("-370,71,-200;-370,70,-200") ' using yellow coords for now
-
-        ' — CYAN segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Cyan).ToString())
-        sb.Append("-370,73,-200;-370,72,-200") ' using black coords for now
-
-        ' — BLUELIGHT segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.BlueLight).ToString())
-        sb.Append("-370,75,-200;-370,74,-200") ' using white coords for now
-
-        ' — BLUE segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Blue).ToString())
-        sb.Append("-370,71,-200;-370,70,-200") ' using yellow coords for now
-
-        ' — PURPLE segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Purple).ToString())
-        sb.Append("-370,73,-200;-370,72,-200") ' using black coords for now
-
-        ' — MAGENTA segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Magenta).ToString())
-        sb.Append("-370,75,-200;-370,74,-200") ' using white coords for now
-
-        ' — PINK segment —
-        sb.Append("#")
-        sb.Append(colorBuilders(ObjectColor.Pink).ToString())
-        sb.Append("-370,71,-200;-370,70,-200") ' using yellow coords for now
+        For i = 0 To ReplySegments.Length - 1
+            If i > 0 Then sb.Append("#"c)
+            Dim segment = colorBuilders(ReplySegments(i).Color)
+            If i = beat Then
+                ' The test blocks follow the cells and absorb the last cell's ";".
+                sb.Append(segment.ToString()).Append(ReplySegments(i).TestBlocks)
+            ElseIf segment.Length > 0 Then
+                ' With no test blocks to absorb it, the last ";" is left off, or the client's split
+                ' would give an empty piece.
+                sb.Append(segment.ToString(0, segment.Length - 1))
+            End If
+        Next
 
         sb.Append("END")
         Return sb.ToString().Replace(vbCr, "").Replace(vbLf, "")
     End Function
+
+
 
 
 
@@ -1539,11 +1758,19 @@ Public Module Module1
         Return Interlocked.Increment(uniqId)
     End Function
 
+
+    'find 2.5                Edit 2.4
+
+    ' Despite its name, this looks the number up in objectDictionary, which is keyed by UniqIdentifier:
+    ' it finds an object by its unique id, not by its structure id. Plugins rely on that; keep it so.
     Public Function GetMyObjectByStructureId(structureId As Integer) As MyObject
         Dim obj As MyObject = Nothing
         objectDictionary.TryGetValue(structureId, obj)
         Return obj
     End Function
+
+
+
 
     Function CalculateFastDistance(point1 As (Integer, Integer, Integer), point2 As (Integer, Integer, Integer)) As Single
         Dim v1 As New Vector3(point1.Item1, point1.Item2, point1.Item3)
@@ -3416,8 +3643,3 @@ Public Module ThinningDebugHelpers
     End Sub
 
 End Module
-
-
-
-
-

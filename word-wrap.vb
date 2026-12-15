@@ -1,4 +1,6 @@
-﻿Imports System.Text
+﻿' Word-wrap.vb
+
+Imports System.Text
 Imports System.Text.RegularExpressions
 
 Public Module WordWrapConsole

@@ -1,4 +1,6 @@
-﻿Imports System.Collections.Concurrent
+﻿' Margins.vb
+
+Imports System.Collections.Concurrent
 Imports Current.PluginApi ' Namespace from your DLL
 
 Public Class Margins
@@ -75,6 +77,19 @@ Public Class Margins
         '================
 
         Private ReadOnly margins As New ConcurrentDictionary(Of String, Margin)
+
+        ' Raised after a margin actually moves, on the mutating thread. A handler
+        ' may read GetMarginInfo and see the new position - or Nothing, if the
+        ' change was a removal. The manager knows nothing of who listens.
+        Public Event MarginChanged(marginId As String)
+
+        Private Sub AnnounceMarginChanged(marginId As String)
+            Try
+                RaiseEvent MarginChanged(marginId)
+            Catch ex As Exception
+                Console.WriteLine($"[MarginManager] MarginChanged failed for '{marginId}': {ex.Message}")
+            End Try
+        End Sub
 
         Public Sub CreateAllDefaultMargins()
             ' For each PanelType in [Enum].GetValues(GetType(PanelType)):
@@ -161,6 +176,8 @@ Public Class Margins
 
             ' By default, we want the margin not visible:
             Module1.structureDrawState.TryAdd(structId, False)
+
+            AnnounceMarginChanged(marginId)   ' A zone waiting for this margin can now build its rectangle.
         End Sub
 
         Public Sub RemoveMargin(marginId As String)
@@ -178,6 +195,9 @@ Public Class Margins
                 If Module1.structureDrawState.ContainsKey(marginObj.StructureID) Then
                     Module1.structureDrawState(marginObj.StructureID) = False
                 End If
+
+                ' After the Throw above, so a refused removal announces nothing.
+                AnnounceMarginChanged(marginId)
             End If
         End Sub
 
@@ -218,6 +238,7 @@ Public Class Margins
             Else
                 RelocateColumnMargin(marginObj, +1)
             End If
+            AnnounceMarginChanged(marginId)
         End Sub
 
 
@@ -231,6 +252,7 @@ Public Class Margins
             Else
                 RelocateColumnMargin(marginObj, -1)
             End If
+            AnnounceMarginChanged(marginId)
         End Sub
 
         ' Jump to a new panel + row if row margin, or panel + column if column margin
@@ -250,6 +272,9 @@ Public Class Margins
             End If
 
             ' RebuildMargin3DLine(marginObj)
+
+            ' After both Throws, so a refused jump announces nothing.
+            AnnounceMarginChanged(marginId)
         End Sub
 
         '---------------------------------------------------------------------------------

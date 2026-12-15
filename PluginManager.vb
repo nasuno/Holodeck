@@ -1,4 +1,6 @@
-﻿' =======================================================
+﻿' PluginManager.vb
+
+' =======================================================
 ' ===============  API IMPLEMENTATION  ==================
 ' =======================================================
 
@@ -261,22 +263,58 @@ Public Class CurrentApiImpl
     Public Function CreateSpatialZone(zoneId As String) As ISpatialZone Implements ICurrentApi.CreateSpatialZone
         If Not spatialZoneDict.ContainsKey(zoneId) Then
             Dim zone As New SpatialZone(zoneId, marginMgr)
-            spatialZoneDict.Add(zoneId, zone)
+            spatialZoneDict.TryAdd(zoneId, zone)
         Else
             Console.WriteLine($"SpatialZone with ID '{zoneId}' already exists.")
         End If
         Return New SpatialZoneAdapter(spatialZoneDict(zoneId))
     End Function
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    ' The zone removes itself from spatialZoneDict as part of DisposeZone, so
+    ' this door and ISpatialZone.DisposeZone lead to the same teardown and both
+    ' are idempotent.
     Public Sub RemoveSpatialZone(zoneId As String) Implements ICurrentApi.RemoveSpatialZone
-        '    If spatialZoneDict.ContainsKey(zoneId) Then
-        '        spatialZoneDict(zoneId).DisposeZone()
-        '        spatialZoneDict.Remove(zoneId)
-        '        Console.WriteLine($"SpatialZone '{zoneId}' removed and disposed.")
-        '    Else
-        '        Console.WriteLine($"SpatialZone '{zoneId}' does not exist.")
-        '    End If
+        Dim zone As SpatialZone = Nothing
+        If spatialZoneDict.TryGetValue(zoneId, zone) Then
+            zone.DisposeZone()
+        Else
+            Console.WriteLine($"SpatialZone '{zoneId}' does not exist.")
+        End If
     End Sub
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     Public Function GetSpatialZone(zoneId As String) As ISpatialZone Implements ICurrentApi.GetSpatialZone
         If spatialZoneDict.ContainsKey(zoneId) Then
@@ -372,10 +410,9 @@ Public Class CurrentApiImpl
     Public Function GetAllSpatialZones() As IEnumerable(Of ISpatialZone) _
         Implements ICurrentApi.GetAllSpatialZones
 
-        SyncLock spatialZoneDict
-            Return spatialZoneDict.Values.
-                   Select(Function(z) New SpatialZoneAdapter(z)).ToList()
-        End SyncLock
+        Return spatialZoneDict.Values.
+               Select(Function(z) New SpatialZoneAdapter(z)).ToList()
+
     End Function
 
     ' ===================================================
@@ -517,7 +554,7 @@ Public Class SpatialZoneAdapter
     End Sub
 
     Public Sub DisposeZone() Implements ISpatialZone.DisposeZone
-        '_zone.DisposeZone() ' Clean up all objects/resources created by this zone
+        _zone.DisposeZone()
     End Sub
 
     Public ReadOnly Property Left As Integer Implements ISpatialZone.Left
@@ -581,6 +618,81 @@ Public Class SpatialZoneAdapter
         Implements ISpatialZone.BoundingBoxAABB
         Get
             Return _zone.BoundingBoxAABB
+        End Get
+    End Property
+
+    Public ReadOnly Property LineCount As Integer Implements ISpatialZone.LineCount
+        Get
+            Return _zone.LineCount
+        End Get
+    End Property
+
+    Public ReadOnly Property VisibleLines As Integer Implements ISpatialZone.VisibleLines
+        Get
+            Return _zone.VisibleLines
+        End Get
+    End Property
+
+    Public ReadOnly Property MaxFirstVisibleLine As Integer Implements ISpatialZone.MaxFirstVisibleLine
+        Get
+            Return _zone.MaxFirstVisibleLine
+        End Get
+    End Property
+
+    Public ReadOnly Property LayoutVersion As Long Implements ISpatialZone.LayoutVersion
+        Get
+            Return _zone.LayoutVersion
+        End Get
+    End Property
+
+    Public ReadOnly Property LayoutLive As Boolean Implements ISpatialZone.LayoutLive
+        Get
+            Return _zone.LayoutLive
+        End Get
+    End Property
+
+    Public Property FirstVisibleLine As Integer Implements ISpatialZone.FirstVisibleLine
+        Get
+            Return _zone.FirstVisibleLine
+        End Get
+        Set(value As Integer)
+            _zone.FirstVisibleLine = value
+        End Set
+    End Property
+
+    Public Function LineAt(index As Integer) As String Implements ISpatialZone.LineAt
+        Return _zone.LineAt(index)
+    End Function
+
+    Public Sub ScrollBy(delta As Integer) Implements ISpatialZone.ScrollBy
+        _zone.ScrollBy(delta)
+    End Sub
+
+    Public Sub ScrollToEnd() Implements ISpatialZone.ScrollToEnd
+        _zone.ScrollToEnd()
+    End Sub
+
+    Public ReadOnly Property IsDisposed As Boolean Implements ISpatialZone.IsDisposed
+        Get
+            Return _zone.IsDisposed
+        End Get
+    End Property
+
+    Public ReadOnly Property BorderStructureId As Integer Implements ISpatialZone.BorderStructureId
+        Get
+            Return _zone.borderStructureId
+        End Get
+    End Property
+
+    Public ReadOnly Property GutterStructureId As Integer Implements ISpatialZone.GutterStructureId
+        Get
+            Return _zone.gutterStructureId
+        End Get
+    End Property
+
+    Public ReadOnly Property FontStructureId As Integer Implements ISpatialZone.FontStructureId
+        Get
+            Return _zone.fontStructureId
         End Get
     End Property
 
@@ -682,7 +794,13 @@ Public Class PluginManager
         With plugin.PluginMetadata
             Console.WriteLine($"Loaded plugin: '{ .Name}' v{ .Version} by { .Author}: { .Description}")
         End With
-        plugin.PluginInstance.Execute(apiRef)
+        ' An uncaught throw on this bare thread ends the whole host; this keeps it to the one plugin.
+        ' Threads the plugin starts for itself are its own affair.
+        Try
+            plugin.PluginInstance.Execute(apiRef)
+        Catch ex As Exception
+            Console.WriteLine($"[Plugin '{plugin.PluginMetadata.Name}'] Stopped by an exception: {ex}")
+        End Try
     End Sub
 
     ' Reports available plugins to the console
@@ -771,9 +889,16 @@ Public Module IniManager
             "",
             "[Tuning]",
             "; Adjustable runtime parameters",
-            "RequiredStationaryFrames=5",
+            "RequiredStationaryFrames=2",
             "ScoreDecayPerFrame=1",
             "ScoreBumpOnBlock=8",
+            "",
+            "[Font]",
+            "; Folder holding the 5x7 glyph files, one .txt per character.",
+            "; SpatialZone reads this once, on the first zone that draws text.",
+            "; Relative paths resolve against the folder holding the exe.",
+            "; %VARS% are expanded. Do NOT quote a path containing spaces.",
+            "Path=plugins/Font5x7",
             "",
             "[predefined margin sets]",
             "; Your margin sets here",

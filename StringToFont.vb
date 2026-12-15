@@ -1,4 +1,6 @@
-﻿Imports System
+﻿' StringToFont.vb
+
+Imports System
 Imports System.IO
 Imports System.Collections.Generic
 
@@ -150,27 +152,31 @@ End Module
 
 Public Module StringToFont
 
+    ' Takes the wrapped document and a window offset. segRow is the row on the
+    ' PANEL, docRow the row of the DOCUMENT; the window is the only difference.
+    ' Key stays SEGMENT coords - InvertColorsOn/Off index this by
+    ' (seg.IndexRow, seg.IndexCol).
     Public Function BuildZoneFontPixelDictionary(
-        zone As SpatialZone,   ' supplies FontSegmenter and WrappedTextQueue
-        fontCharMap As CharacterMap   ' CharacterMap with loaded glyphs
+        zone As SpatialZone,
+        fontCharMap As CharacterMap,
+        documentLines As List(Of String),
+        firstVisibleLine As Integer
     ) As Dictionary(Of (Integer, Integer), (List(Of (Integer, Integer)), List(Of (Integer, Integer))))
 
         Const FontPixelRows As Integer = 7
         Const FontPixelCols As Integer = 5
 
-        ' Dictionary where (rowIdx, colIdx) maps to (offPixels, onPixels)
         Dim result As New Dictionary(Of (Integer, Integer), (List(Of (Integer, Integer)), List(Of (Integer, Integer))))
         Dim fallbackSlashEntry As CharacterEntry = Nothing
         If Not fontCharMap.LookupByName.TryGetValue("Slash", fallbackSlashEntry) Then
             Throw New Exception("Fallback 'Slash' character not found in font map!")
         End If
 
-        ' Work with a copy of the queue so the original is not consumed
-        Dim queueCopy As New Queue(Of String)(zone.WrappedTextQueue)
-        Dim rowIdx As Integer = 0
+        For segRow As Integer = 0 To zone.FontSegmenter.SegmentRows - 1
+            Dim docRow As Integer = firstVisibleLine + segRow
+            If docRow >= documentLines.Count Then Exit For
 
-        While queueCopy.Count > 0 AndAlso rowIdx < zone.FontSegmenter.SegmentRows
-            Dim line As String = queueCopy.Dequeue()
+            Dim line As String = documentLines(docRow)
             For colIdx As Integer = 0 To Math.Min(line.Length, zone.FontSegmenter.SegmentColumns) - 1
                 Dim c As Char = line(colIdx)
                 Dim entry As CharacterEntry = Nothing
@@ -178,8 +184,7 @@ Public Module StringToFont
                     entry = fallbackSlashEntry
                 End If
 
-                Dim seg = zone.FontSegmenter.GetSegment(rowIdx, colIdx)
-                ' Each pixel coordinate is (panelRow, panelCol) in the overall panel grid.
+                Dim seg = zone.FontSegmenter.GetSegment(segRow, colIdx)
                 Dim offPixels As New List(Of (Integer, Integer))
                 Dim onPixels As New List(Of (Integer, Integer))
                 For pixelRow As Integer = 0 To FontPixelRows - 1
@@ -194,10 +199,9 @@ Public Module StringToFont
                         End If
                     Next
                 Next
-                result((rowIdx, colIdx)) = (offPixels, onPixels)
+                result((segRow, colIdx)) = (offPixels, onPixels)
             Next
-            rowIdx += 1
-        End While
+        Next
 
         Return result
     End Function
