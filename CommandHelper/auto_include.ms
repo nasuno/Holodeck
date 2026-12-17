@@ -193,16 +193,26 @@ proc _colorblocks(@segment, @blockType, @drawn, @tracked) {
 }
 
 proc _splitToBlackAndWhite(@theString) {
+    # Set to false for glowstone/black_wool, or true to swap them
+    @invert = true
+
+    @bg = 'glowstone'
+    @fg = 'black_wool'
+    if(@invert) {
+        @bg = 'black_wool'
+        @fg = 'glowstone'
+    }
+
     # The block for each segment, by position: Black, White, Yellow, WhiteDim, GreyLight, Grey, Brown, Red,
     # Orange, Lime, Green, Cyan, BlueLight, Blue, Purple, Magenta, Pink, then glowstone in the hollow and
     # air on a panel. Segments 0 and 3 hold background only (glowstone on a panel, air in the hollow), so
     # their cells leave holo.drawn; every other segment's cells join it. The host sends all 19, empty or
     # not. Now and then one of segments 0 to 16 ends with its two test blocks, the host's heartbeat. They
     # are not in the host's picture, so whether they end up tracked matters not: a later beat rewrites them.
-    @types = array('glowstone', 'black_wool', 'yellow_wool', 'air', 'light_gray_wool', 'gray_wool',
+    @types = array(@bg, @fg, 'yellow_wool', 'air', 'light_gray_wool', 'gray_wool',
                    'brown_wool', 'red_wool', 'orange_wool', 'lime_wool', 'green_wool', 'cyan_wool',
                    'light_blue_wool', 'blue_wool', 'purple_wool', 'magenta_wool', 'pink_wool',
-                   'glowstone', 'air')
+                   @bg, 'air')
     @drawn = import('holo.drawn')
     foreach(split('#', @theString), @n, @segment) {
         if(@segment != '') {
