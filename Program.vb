@@ -539,9 +539,17 @@ Public Module Module1
 
 
     ' Response handling for HTTP server
-    Private responseString As String = ""
+    ' IMPORTANT: Always use UTF8Encoding(False) with StreamWriter.
+    ' Encoding.UTF8 causes StreamWriter to prepend a 3-byte UTF-8 BOM, breaking the client parser.
+    ' Declaration order matters in a VB Module: Utf8NoBom and rawResponseStream MUST precede rawResponseWriter.
+    Private ReadOnly Utf8NoBom As New UTF8Encoding(encoderShouldEmitUTF8Identifier:=False)
+    Private ReadOnly rawResponseStream As New MemoryStream()
+    Private ReadOnly rawResponseWriter As New StreamWriter(rawResponseStream, Utf8NoBom, 4096, leaveOpen:=True)
+    Private ReadOnly packedResponseStream As New MemoryStream()
+    Private ReadOnly CrLfChars As Char() = {ControlChars.Cr, ControlChars.Lf}
     Private responseReady As Boolean = False
     Private processingLock As New Object()
+
 
 
     Sub Main()
@@ -777,26 +785,29 @@ Public Module Module1
 
 
 
-                    Dim buffer As Byte() = Encoding.UTF8.GetBytes(responseString)
-                    ' Packed only for a client that asks for it. CommandHelper's http_request asks for gzip by
-                    ' default and unpacks it in Java on its request thread, so the server thread pays nothing.
-                    ' Optimal over Fastest: about a seventh smaller, for about 0.1 ms more on a usual frame.
+                    ' Pre-compressed on the background ProcessData thread (TestBlocksPlusColors) when
+                    ' payload >= GzipMinBytes. CommandHelper's http_request asks for gzip by default and
+                    ' unpacks it in Java on its request thread; non-gzip clients or small replies fall
+                    ' straight through to rawResponseStream.
                     Dim acceptEncoding = request.Headers("Accept-Encoding")
-                    If buffer.Length >= GzipMinBytes AndAlso acceptEncoding IsNot Nothing AndAlso acceptEncoding.Contains("gzip") Then
-                        Using packed As New MemoryStream()
-                            Using gz As New GZipStream(packed, CompressionLevel.Optimal)
-                                gz.Write(buffer, 0, buffer.Length)
-                            End Using
-                            buffer = packed.ToArray()
-                        End Using
+                    Dim outBuf As Byte()
+                    Dim outLen As Integer
+                    If packedResponseStream.Length > 0L AndAlso acceptEncoding IsNot Nothing AndAlso acceptEncoding.Contains("gzip", StringComparison.OrdinalIgnoreCase) Then
+                        outBuf = packedResponseStream.GetBuffer()
+                        outLen = CInt(packedResponseStream.Length)
                         response.AddHeader("Content-Encoding", "gzip")
+                    Else
+                        outBuf = rawResponseStream.GetBuffer()
+                        outLen = CInt(rawResponseStream.Length)
                     End If
-                    response.ContentLength64 = buffer.Length
+                    response.ContentLength64 = outLen
 
-                    response.OutputStream.Write(buffer, 0, buffer.Length)
+                    response.OutputStream.Write(outBuf, 0, outLen)
                     response.OutputStream.Close()
                     response.Close()
                     delivered = True
+
+
 
                     ' Ready: handle request 
                     'HandleMCCommand(zone, apiImpl, pluginManager, marginMgr)
@@ -932,9 +943,6 @@ Public Module Module1
     Private resyncCells As List(Of (Double, Double, Double)) = Nothing
 
 
-    ' Cached output StringBuilder
-    Private CachedOutputBuilder As New StringBuilder()
-
     ' Default scheme: all ranks 0 = every contest ties = legacy first-writer
     ' twinkle, byte-for-byte the behavior before this feature existed. Active
     ' until a plugin volunteers otherwise (contract C4 in Current.PluginApi).
@@ -1016,7 +1024,7 @@ Public Module Module1
             Dim structureDrawStateSnapshot = New Dictionary(Of Integer, Boolean)(structureDrawState)
             Dim structureDrawStateSnapshot_UCS = New Dictionary(Of Integer, Boolean)(structureDrawState_UCS)
 
-            responseString = GenerateResponseString(
+            GenerateResponseString(
                 structureDrawStateSnapshot,
                 structureDrawStateSnapshot_UCS
             )
@@ -1030,6 +1038,9 @@ Public Module Module1
             ' ########################################################################## RenderTriangleSortDebugOverlay()
             'RenderTriangleSortDebugOverlay()
 
+            ' Show the response payload as it is in its deployed form (must stay before Finally/responseReady = True)
+            'Console.WriteLine(Utf8NoBom.GetString(rawResponseStream.GetBuffer(), 0, CInt(rawResponseStream.Length)))
+
         Catch ex As Exception
             ' Empty delta: the client holds its picture and the idemp echo stays current. Sound only because
             ' GenerateResponseString swaps its buffers last, so a failed frame committed nothing. Clear the
@@ -1039,7 +1050,7 @@ Public Module Module1
             For Each sb In CachedColorBuilders.Values
                 sb.Clear()
             Next
-            responseString = TestBlocksPlusColors(CachedColorBuilders)
+            TestBlocksPlusColors(CachedColorBuilders)
 
 
         Finally
@@ -1051,8 +1062,6 @@ Public Module Module1
         End Try
 
 
-        ' Show the response string as it is in its deployed form
-        'Console.WriteLine(responseString)
     End Sub
 
 
@@ -1071,11 +1080,9 @@ Public Module Module1
     Private HollowMinY, HollowMaxY As Integer
     Private HollowMinZ, HollowMaxZ As Integer
 
-    ' Cached static array of PanelType enum values
-    Private CachedPanelTypeValues As PanelType() = CType([Enum].GetValues(GetType(PanelType)), PanelType())
-
     ' Cached static PanelBounds
     Private CachedPanelBounds As PanelBounds = Nothing
+
 
     ' Cached StringBuilder dictionary for each ObjectColor, and for the two keys below
     Private CachedColorBuilders As Dictionary(Of ObjectColor, StringBuilder) = Nothing
@@ -1144,17 +1151,16 @@ Public Module Module1
     ' GENERATE RESPONSE STRING — 
     ' ═══════════════════════════════════════════════════════════════════════════
 
-    Public Function GenerateResponseString(
+    Public Sub GenerateResponseString(
         structureDrawState As Dictionary(Of Integer, Boolean),
         structureDrawState_UCS As Dictionary(Of Integer, Boolean)
-    ) As String
+    )
 
         '-----------------------------------------------------------------------
         ' INITIALIZATION — cache pulls and per-call containers
         '-----------------------------------------------------------------------
-        Dim PanelTypeValues As PanelType() = CachedPanelTypeValues
-        Dim PanelTypeCount As Integer = PanelTypeValues.Length
         Dim bounds As PanelBounds = CachedPanelBounds
+
 
         EnsureFrameRanks()
         Dim frameRanks As Integer() = _frameRanks
@@ -1231,31 +1237,39 @@ Public Module Module1
 
 
 
+        frameBlockCounts.Clear()
+
         '-----------------------------------------------------------------------
         ' WCS OBJECT PROCESSING — uses frozen FrameObject coordinates against frozen frameTriangles
         '-----------------------------------------------------------------------
         Dim wcsObjects = frameObjectsWCS
         Dim wcsCount = frameObjectCountWCS
-        Parallel.For(0, wcsCount, Sub(i)
-                                      Dim obj = wcsObjects(i)
+        Parallel.For(Of Dictionary(Of Integer, Integer))(
+            0,
+            wcsCount,
+            Function() New Dictionary(Of Integer, Integer)(),
+            Function(i As Integer, loopState As ParallelLoopState, localCounts As Dictionary(Of Integer, Integer)) As Dictionary(Of Integer, Integer)
+                Dim obj = wcsObjects(i)
 
-                                      ' Structure visibility check. No entry means shown: TryGetValue writes False on a
-                                      ' miss, so the old "= True" never held and such objects were hidden.
-                                      Dim structureOnNow As Boolean
-                                      If structureDrawState.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return
+                ' Structure visibility check. No entry means shown: TryGetValue writes False on a
+                ' miss, so the old "= True" never held and such objects were hidden.
+                Dim structureOnNow As Boolean
+                If structureDrawState.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return localCounts
 
-                                      Dim objWCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
+                Dim objWCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
 
-                                      ' Ray obstruction check — MODIFIED: cross-system aware
-                                      If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
+                ' Ray obstruction check — MODIFIED: cross-system aware
+                If IsRayBlocked(obsWCS, objWCS, obsUCS, localCounts) Then Return localCounts
 
-                                      ' Interior check and panel intersection
-                                      Dim coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
-                                      If coord.Item1 = Integer.MinValue Then Return
+                ' Interior check and panel intersection
+                Dim coord = ComputeFinalCoord(objWCS, obsWCS, bounds)
+                If coord.Item1 = Integer.MinValue Then Return localCounts
 
-                                      ' Record intersection
-                                      RecordResult(obj, coord, tempObjectsIntersectionDict, wcsResults, frameRanks)
-                                  End Sub)
+                ' Record intersection
+                RecordResult(obj, coord, tempObjectsIntersectionDict, wcsResults, frameRanks)
+                Return localCounts
+            End Function,
+            AddressOf MergeLocalBlockCounts)
 
         '-----------------------------------------------------------------------
         ' UCS OBJECT PROCESSING — uses frozen FrameObject coordinates against frozen frameTriangles
@@ -1263,41 +1277,50 @@ Public Module Module1
         '-----------------------------------------------------------------------
         Dim ucsObjects = frameObjectsUCS
         Dim ucsCount = frameObjectCountUCS
-        Parallel.For(0, ucsCount, Sub(i)
-                                      Dim obj = ucsObjects(i)
+        Parallel.For(Of Dictionary(Of Integer, Integer))(
+            0,
+            ucsCount,
+            Function() New Dictionary(Of Integer, Integer)(),
+            Function(i As Integer, loopState As ParallelLoopState, localCounts As Dictionary(Of Integer, Integer)) As Dictionary(Of Integer, Integer)
+                Dim obj = ucsObjects(i)
 
-                                      ' Structure visibility check. No entry means shown: TryGetValue writes False on a
-                                      ' miss, so the old "= True" never held and such objects were hidden.
-                                      Dim structureOnNow As Boolean
-                                      If structureDrawState_UCS.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return
+                ' Structure visibility check. No entry means shown: TryGetValue writes False on a
+                ' miss, so the old "= True" never held and such objects were hidden.
+                Dim structureOnNow As Boolean
+                If structureDrawState_UCS.TryGetValue(obj.StructureId, structureOnNow) AndAlso Not structureOnNow Then Return localCounts
 
+                ' Object coordinates in UCS space
+                Dim objUCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
+                ' Transform to WCS for panel intersection
+                Dim objWCS = CurrentUCS.ToWCS(objUCS)
 
-                                      ' Object coordinates in UCS space
-                                      Dim objUCS = (CDbl(obj.X), CDbl(obj.Y), CDbl(obj.Z))
-                                      ' Transform to WCS for panel intersection
-                                      Dim objWCS = CurrentUCS.ToWCS(objUCS)
+                ' Ray obstruction check — cross-system
+                If IsRayBlocked(obsWCS, objWCS, obsUCS, localCounts) Then Return localCounts
 
-                                      ' Ray obstruction check — cross-system
-                                      If IsRayBlocked(obsWCS, objWCS, obsUCS) Then Return
+                ' Interior check in UCS space (virtual holodeck)
+                Dim isInteriorUCS = objUCS.Item1 > uMinX AndAlso objUCS.Item1 < uMaxX AndAlso
+                                    objUCS.Item2 > uMinY AndAlso objUCS.Item2 < uMaxY AndAlso
+                                    objUCS.Item3 > uMinZ AndAlso objUCS.Item3 < uMaxZ
 
-                                      ' Interior check in UCS space (virtual holodeck)
-                                      Dim isInteriorUCS = objUCS.Item1 > uMinX AndAlso objUCS.Item1 < uMaxX AndAlso
-                                                          objUCS.Item2 > uMinY AndAlso objUCS.Item2 < uMaxY AndAlso
-                                                          objUCS.Item3 > uMinZ AndAlso objUCS.Item3 < uMaxZ
+                Dim coord As (Integer, Integer, Integer)
+                If isInteriorUCS Then
+                    ' Interior: use transformed WCS position directly
+                    coord = (CInt(Math.Round(objWCS.Item1)), CInt(Math.Round(objWCS.Item2)), CInt(Math.Round(objWCS.Item3)))
+                Else
+                    ' Exterior: compute panel intersection in WCS
+                    coord = ComputeFinalCoord(objWCS, obsWCS, bounds)
+                    If coord.Item1 = Integer.MinValue Then Return localCounts
+                End If
 
-                                      Dim coord As (Integer, Integer, Integer)
-                                      If isInteriorUCS Then
-                                          ' Interior: use transformed WCS position directly
-                                          coord = (CInt(Math.Round(objWCS.Item1)), CInt(Math.Round(objWCS.Item2)), CInt(Math.Round(objWCS.Item3)))
-                                      Else
-                                          ' Exterior: compute panel intersection in WCS
-                                          coord = ComputeFinalCoord(objWCS, obsWCS, bounds, PanelTypeValues, PanelTypeCount)
-                                          If coord.Item1 = Integer.MinValue Then Return
-                                      End If
+                ' Record intersection
+                RecordResult(obj, coord, tempObjectsIntersectionDict, ucsResults, frameRanks)
+                Return localCounts
+            End Function,
+            AddressOf MergeLocalBlockCounts)
 
-                                      ' Record intersection
-                                      RecordResult(obj, coord, tempObjectsIntersectionDict, ucsResults, frameRanks)
-                                  End Sub)
+        ' Apply clamped per-set block scores and hot marks once on the single frame thread
+        ApplyFrameTriangleBlockScores()
+
 
 
 
@@ -1418,18 +1441,18 @@ Public Module Module1
             End If
         Next
 
-        ' Swap last: the swap commits this frame as the client's picture. Building the string first means a
+        ' Swap last: the swap commits this frame as the client's picture. Writing the response buffer first means a
         ' throw leaves nothing committed, which ProcessData's empty-delta fallback relies upon.
-        Dim frameString = TestBlocksPlusColors(colorBuilders)
+        TestBlocksPlusColors(colorBuilders)
 
         useBufferA = Not useBufferA
         If keyframe Then
             resyncRequested = False
             resyncCells = Nothing
         End If
-        Return frameString
 
-    End Function
+    End Sub
+
 
 
 
@@ -1463,75 +1486,57 @@ Public Module Module1
     Private Const MaxPlottable As Double = 1000000000.0
 
     Private Function ComputeFinalCoord(objPos As (Double, Double, Double), obsWCS As (Double, Double, Double),
-                                       bounds As PanelBounds, panelTypes As PanelType(), panelCount As Integer) As (Integer, Integer, Integer)
+                                       bounds As PanelBounds) As (Integer, Integer, Integer)
+        ' Not(<=) rather than >, so NaN is rejected too.
         If Not (Math.Abs(objPos.Item1) <= MaxPlottable AndAlso Math.Abs(objPos.Item2) <= MaxPlottable AndAlso
                 Math.Abs(objPos.Item3) <= MaxPlottable) Then Return (Integer.MinValue, 0, 0)
-        Dim ix = CInt(objPos.Item1), iy = CInt(objPos.Item2), iz = CInt(objPos.Item3)
 
+        ' Long: the differences and squares below can overflow Integer.
+        Dim x = CLng(objPos.Item1), y = CLng(objPos.Item2), z = CLng(objPos.Item3)
 
-
-
-
-
-
-
-
-
-
-
-
-
-        Dim ux = CInt(obsWCS.Item1), uy = CInt(obsWCS.Item2), uz = CInt(obsWCS.Item3)
-
-        ' Interior check
-        If ix > HollowMinX AndAlso ix < HollowMaxX AndAlso
-           iy > HollowMinY AndAlso iy < HollowMaxY AndAlso
-           iz > HollowMinZ AndAlso iz < HollowMaxZ Then
-            Return (ix, iy, iz)
+        If x > HollowMinX AndAlso x < HollowMaxX AndAlso
+           y > HollowMinY AndAlso y < HollowMaxY AndAlso
+           z > HollowMinZ AndAlso z < HollowMaxZ Then
+            Return (CInt(x), CInt(y), CInt(z))
         End If
 
-        ' Panel intersection
-        Dim result = PanelHelpers.GetHolodecPanelIntersections((ux, uy, uz), (ix, iy, iz), panelData, panelCount)
-        If result.Item2 = 0 Then Return (Integer.MinValue, 0, 0)
+        Dim ux = CLng(obsWCS.Item1), uy = CLng(obsWCS.Item2), uz = CLng(obsWCS.Item3)
+        Dim dx = x - ux, dy = y - uy, dz = z - uz
+        Dim minDistSq As Long = Long.MaxValue
+        Dim best As (Integer, Integer, Integer) = (Integer.MinValue, 0, 0)
 
-        Dim x = CLng(ix), y = CLng(iy), z = CLng(iz)
-        Dim distToUser As Long = (CLng(ux) - x) * (CLng(ux) - x) + (CLng(uy) - y) * (CLng(uy) - y) + (CLng(uz) - z) * (CLng(uz) - z)
-        Dim minDist = Single.MaxValue
-        Dim best = (Integer.MinValue, 0, 0)
-
-        For i = 0 To panelCount - 1
-            If (result.Item2 And (1 << i)) = 0 Then Continue For
-            Dim t = result.Item1(i).ToTuple()
-            Dim rx = CInt(Math.Round(t.x)), ry = CInt(Math.Round(t.y)), rz = CInt(Math.Round(t.z))
-
-            ' Snap to panel grid
-            Dim snap As (Integer, Integer, Integer)
-            Select Case panelTypes(i)
-                Case PanelType.TopPanel : snap = (rx, panelData.Top_a.Item2, rz)
-                Case PanelType.BottomPanel : snap = (rx, panelData.Bottom_a.Item2, rz)
-                Case PanelType.NorthPanel : snap = (rx, ry, panelData.North_a.Item3)
-                Case PanelType.SouthPanel : snap = (rx, ry, panelData.South_a.Item3)
-                Case PanelType.EastPanel : snap = (panelData.East_a.Item1, ry, rz)
-                Case PanelType.WestPanel : snap = (panelData.West_a.Item1, ry, rz)
-                Case Else : snap = (rx, ry, rz)
+        ' On a tie the earlier panel wins; do not reorder.
+        For i = 0 To 5
+            Dim panel As PanelType
+            Dim t As Double   ' 0 = observer, 1 = object
+            Select Case i
+                Case 0 : panel = PanelType.BottomPanel : t = (panelData.Bottom_a.Item2 - uy) / dy
+                Case 1 : panel = PanelType.NorthPanel : t = (panelData.North_a.Item3 - uz) / dz
+                Case 2 : panel = PanelType.EastPanel : t = (panelData.East_a.Item1 - ux) / dx
+                Case 3 : panel = PanelType.SouthPanel : t = (panelData.South_a.Item3 - uz) / dz
+                Case 4 : panel = PanelType.WestPanel : t = (panelData.West_a.Item1 - ux) / dx
+                Case 5 : panel = PanelType.TopPanel : t = (panelData.Top_a.Item2 - uy) / dy
+                Case Else : Continue For
             End Select
 
-            ' Bounds check
-            If Not bounds.IsPointWithinPanel(panelTypes(i), snap) Then Continue For
+            ' Ray parallel to panel: "/" yields Infinity or NaN, and both are skipped here.
+            If Not (t >= 0.0 AndAlso t <= 1.0) Then Continue For
 
-            ' Distance gate
-            Dim dx = CLng(snap.Item1) - x, dy = CLng(snap.Item2) - y, dz = CLng(snap.Item3) - z
-            If dx * dx + dy * dy + dz * dz > distToUser Then Continue For
+            Dim snap = (CInt(ux + t * dx), CInt(uy + t * dy), CInt(uz + t * dz))
+            If Not bounds.IsPointWithinPanel(panel, snap) Then Continue For
 
-            ' Tie-breaking
-            Dim d = CalculateFastDistance((CInt(x), CInt(y), CInt(z)), snap)
-            If d < minDist Then
-                minDist = d
+            ' Nearest to the object, not to the observer.
+            Dim sx = snap.Item1 - x, sy = snap.Item2 - y, sz = snap.Item3 - z
+            Dim dSq = sx * sx + sy * sy + sz * sz
+            If dSq < minDistSq Then
+                minDistSq = dSq
                 best = snap
             End If
         Next
+
         Return best
     End Function
+
 
     ' Record intersection and color. RANKED CONTEST: when a cell is claimed
     ' twice within one system's parallel pass, the higher-ranked color wins;
@@ -1645,22 +1650,38 @@ Public Module Module1
     Private Const HeartbeatEvery As Integer = 20
     Private heartbeatTick As Integer = 0
 
-    Private Function TestBlocksPlusColors(colorBuilders As Dictionary(Of ObjectColor, StringBuilder)) As String
-        ' Reuse cached StringBuilder
-        Dim sb As StringBuilder = CachedOutputBuilder
-        sb.Clear()
 
-        ' we put our idemp flags here
+    Private Sub WriteSanitized(writer As StreamWriter, value As String)
+        If String.IsNullOrEmpty(value) Then Return
+        If value.IndexOfAny(CrLfChars) < 0 Then
+            writer.Write(value)
+            Return
+        End If
+        For Each ch In value
+            If ch <> ControlChars.Cr AndAlso ch <> ControlChars.Lf Then
+                writer.Write(ch)
+            End If
+        Next
+    End Sub
 
-        sb.Append(mccommandidemp)
-        sb.Append("!")
-        sb.Append(rightlickidemp)
-        sb.Append("!")
-        sb.Append(leftlickidemp)
+    Private Sub TestBlocksPlusColors(colorBuilders As Dictionary(Of ObjectColor, StringBuilder))
+        ' Reset first so Flush() drains any stale writer chars at offset 0 of already-allocated memory
+        ' (cannot re-throw OOM on an oversized stream), then clear again to discard those drained bytes.
+        rawResponseStream.SetLength(0)
+        rawResponseWriter.Flush()
+        rawResponseStream.SetLength(0)
+
+        ' we put our idemp flags here (sanitized against CR/LF without allocating on clean strings)
+        WriteSanitized(rawResponseWriter, mccommandidemp)
+        rawResponseWriter.Write("!"c)
+        WriteSanitized(rawResponseWriter, rightlickidemp)
+        rawResponseWriter.Write("!"c)
+        WriteSanitized(rawResponseWriter, leftlickidemp)
         ' Fourth field: the host session, so the client can tell the host restarted.
-        sb.Append("!").Append(hostSession)
+        rawResponseWriter.Write("!"c)
+        rawResponseWriter.Write(hostSession)
 
-        sb.Append("BEGIN%")
+        rawResponseWriter.Write("BEGIN%")
 
         ' The segment that carries this reply's test blocks, or -1. The first MaxObjectColor segments are
         ' the colors that have them. The count wraps after one round of them, so it can never overflow.
@@ -1668,23 +1689,36 @@ Public Module Module1
         heartbeatTick = (heartbeatTick + 1) Mod (HeartbeatEvery * MaxObjectColor)
 
         For i = 0 To ReplySegments.Length - 1
-            If i > 0 Then sb.Append("#"c)
+            If i > 0 Then rawResponseWriter.Write("#"c)
             Dim segment = colorBuilders(ReplySegments(i).Color)
             If i = beat Then
                 ' The test blocks follow the cells and absorb the last cell's ";".
-                sb.Append(segment.ToString()).Append(ReplySegments(i).TestBlocks)
+                ' StreamWriter.Write(StringBuilder) walks StringBuilder.GetChunks() with zero string allocation.
+                If segment.Length > 0 Then rawResponseWriter.Write(segment)
+                rawResponseWriter.Write(ReplySegments(i).TestBlocks)
             ElseIf segment.Length > 0 Then
-                ' With no test blocks to absorb it, the last ";" is left off, or the client's split
-                ' would give an empty piece.
-                sb.Append(segment.ToString(0, segment.Length - 1))
+                ' With no test blocks to absorb it, drop the trailing ";" in O(1) before writing.
+                ' Safe because CachedColorBuilders are cleared on the next frame (and on error fallback).
+                segment.Length -= 1
+                rawResponseWriter.Write(segment)
             End If
         Next
 
-        sb.Append("END")
-        Return sb.ToString().Replace(vbCr, "").Replace(vbLf, "")
-    End Function
+        rawResponseWriter.Write("END")
+        rawResponseWriter.Flush()
 
-
+        ' Pre-compress on the background ProcessData thread while responseReady is False, so RunHttpServer
+        ' only selects and writes the ready buffer. Always reset packedResponseStream first so a small
+        ' frame (or Catch empty delta) never leaves a previous frame's gzip bytes behind.
+        ' Optimal over Fastest: about a seventh smaller, for about 0.1 ms more on a usual frame.
+        packedResponseStream.SetLength(0)
+        Dim rawLen As Integer = CInt(rawResponseStream.Length)
+        If rawLen >= GzipMinBytes Then
+            Using gz As New GZipStream(packedResponseStream, CompressionLevel.Optimal, leaveOpen:=True)
+                gz.Write(rawResponseStream.GetBuffer(), 0, rawLen)
+            End Using
+        End If
+    End Sub
 
 
 
@@ -1949,14 +1983,16 @@ Public Module Module1
             lastBuiltMembershipVersion = v
         End If
 
-        ' Decay scores over the cached set ids; clamp at 0.
+        ' Decay scores over the cached set ids; clamp at 0. Use TryUpdate so a concurrent
+        ' RemoveAllTrianglesInSet on a plugin thread is never resurrected by the indexer.
         For i As Integer = 0 To cachedSetCount - 1
             Dim setId As Integer = cachedSetIds(i)
             Dim oldVal As Integer
             If triangleSetSortScores.TryGetValue(setId, oldVal) Then
-                triangleSetSortScores(setId) = Math.Max(0, oldVal - SCORE_DECAY_PER_FRAME)
+                triangleSetSortScores.TryUpdate(setId, Math.Max(0, oldVal - SCORE_DECAY_PER_FRAME), oldVal)
             End If
         Next
+
 
         ' Frame-local score view. Iterating triangleSetSortScores preserves the prior tie ordering.
         sortScoresBuffer.Clear()
@@ -2029,18 +2065,58 @@ Public Module Module1
         hotSetIds.Clear()
     End Sub
 
-    ' Called during ray consumption (runs in parallel) when a set blocks. Raises its score and marks it
-    ' hot for next frame by stamping hotMark(setId)=hotGen. Prep treats a set as hot iff its mark equals
-    ' the current hotGen, then advances hotGen; this replaces clearing a per-frame hot set.
-    Private Sub BumpTriangleSetScore_Global(setId As Integer)
-        Dim current As Integer = 0
-        If triangleSetSortScores.TryGetValue(setId, current) Then
-            triangleSetSortScores(setId) = current + SCORE_BUMP_ON_BLOCK
-        Else
-            triangleSetSortScores.TryAdd(setId, SCORE_BUMP_ON_BLOCK)
-        End If
-        hotMark(setId) = hotGen
+    ' Ceiling for accumulated triangle-set sort scores. Stays well below Integer.MaxValue so checked
+    ' VB.NET Integer addition can never throw OverflowException and wedge ProcessData on empty deltas.
+    Private Const MAX_TRIANGLE_SET_SCORE As Integer = 1000000000
+
+    ' Per-frame block-count accumulator populated by Parallel.For localFinally and drained once on the
+    ' single frame thread in ApplyFrameTriangleBlockScores.
+    Private frameBlockCounts As New Dictionary(Of Integer, Long)()
+    Private ReadOnly frameBlockMergeLock As New Object()
+
+    ' Runs once per worker thread at the end of each Parallel.For pass.
+    Private Sub MergeLocalBlockCounts(localCounts As Dictionary(Of Integer, Integer))
+        If localCounts.Count = 0 Then Return
+        SyncLock frameBlockMergeLock
+            For Each kvp In localCounts
+                Dim prev As Long = 0
+                frameBlockCounts.TryGetValue(kvp.Key, prev)
+                frameBlockCounts(kvp.Key) = prev + kvp.Value
+            Next
+        End SyncLock
     End Sub
+
+    ' Applies this frame's aggregated block counts to triangleSetSortScores (clamped) and stamps
+    ' hotMark(setId)=hotGen on the single frame thread after both WCS and UCS Parallel.For passes.
+    Private Sub ApplyFrameTriangleBlockScores()
+        If frameBlockCounts.Count = 0 Then Return
+
+        Dim bump As Long = Math.Max(0, SCORE_BUMP_ON_BLOCK)
+        For Each kvp In frameBlockCounts
+            Dim setId As Integer = kvp.Key
+            Dim hits As Long = kvp.Value
+
+            Dim delta As Long
+            If bump = 0 OrElse hits <= 0 Then
+                delta = 0
+            ElseIf hits >= CLng(MAX_TRIANGLE_SET_SCORE) \ bump Then
+                delta = MAX_TRIANGLE_SET_SCORE
+            Else
+                delta = hits * bump
+            End If
+
+            Dim current As Integer = 0
+            If triangleSetSortScores.TryGetValue(setId, current) Then
+                Dim nextScore As Long = CLng(current) + delta
+                If nextScore > MAX_TRIANGLE_SET_SCORE Then nextScore = MAX_TRIANGLE_SET_SCORE
+                If nextScore < 0 Then nextScore = 0
+                If triangleSetSortScores.TryUpdate(setId, CInt(nextScore), current) Then
+                    hotMark(setId) = hotGen
+                End If
+            End If
+        Next
+    End Sub
+
 
 
 
@@ -2073,7 +2149,8 @@ Public Module Module1
     ' ProcessData call, so the buffer and count are stable during consumption.
     Private Function IsRayBlocked(obsWCS As (Double, Double, Double),
                               targetWCS As (Double, Double, Double),
-                              obsUCS As (Double, Double, Double)) As Boolean
+                              obsUCS As (Double, Double, Double),
+                              localBlockCounts As Dictionary(Of Integer, Integer)) As Boolean
         Dim tris = frameTriangles
         Dim count As Integer = frameTriangleCount
         If count = 0 Then Return False
@@ -2101,12 +2178,16 @@ Public Module Module1
             End If
 
             If RayIntersectsTriangle(obs, dir, rayLen, ft.Tri) Then
-                BumpTriangleSetScore_Global(ft.Tri.TriangleSetId)
+                Dim setId As Integer = ft.Tri.TriangleSetId
+                Dim prevHits As Integer = 0
+                localBlockCounts.TryGetValue(setId, prevHits)
+                localBlockCounts(setId) = prevHits + 1
                 Return True
             End If
         Next
         Return False
     End Function
+
 
     ' Möller–Trumbore ray-triangle intersection — 
     Private Function RayIntersectsTriangle(obs As (Double, Double, Double), dir As (Double, Double, Double),
@@ -2135,11 +2216,13 @@ Public Module Module1
         Return False
     End Function
 
-    ' Fast Ray-AABB intersection using slab method — 
+    ' Fast Ray-AABB intersection using slab method — clamped to segment [0, 1] (observer to target)
+    ' so triangles behind the observer (t < 0) or beyond the target (t > 1) are culled before Möller-Trumbore.
     Private Function RayIntersectsAABB(rayOrigin As (Double, Double, Double), rayDir As (Double, Double, Double),
                                        min As (Double, Double, Double), max As (Double, Double, Double)) As Boolean
-        Dim tmin As Double = Double.NegativeInfinity
-        Dim tmax As Double = Double.PositiveInfinity
+        Dim tmin As Double = 0.0
+        Dim tmax As Double = 1.0
+
 
         For i As Integer = 0 To 2
             Dim origin As Double, dir As Double, bmin As Double, bmax As Double
@@ -2249,9 +2332,11 @@ Public Module Module1
         sortedSetIds.TryRemove(setId, dummyByte)
         allSetIds.TryRemove(setId, dummyByte)
         triangleSetSortScores.TryRemove(setId, dummyInt)
+        hotMark.TryRemove(setId, dummyInt)
 
         If removed Then Interlocked.Increment(membershipVersion)
     End Sub
+
 
     ' ═══════════════════════════════════════════════════════════════════════════
     ' TRIANGLE API — 
